@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { FileDown, FileUp, ImagePlus, Plus, Search, Trash2, X } from 'lucide-react';
 import { isSupabaseConfigured } from './lib/supabase.js';
 import { extractPdf, newRow } from './utils/pdfParser.js';
-import { exportDocx, justification } from './utils/exportDocx.js';
+import { exportDocx, exportSketchesDocx, justification } from './utils/exportDocx.js';
 
 const STORAGE_KEY = 'gestion-amiante-v1';
 
@@ -77,7 +77,7 @@ function RowEditor({ row, onChange, onDelete }) {
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
         <div className="flex flex-wrap items-center gap-4">
-          {isAsb && (
+          {(
             <>
               <label className="flex items-center gap-2 text-sm font-medium">
                 <input
@@ -86,7 +86,7 @@ function RowEditor({ row, onChange, onDelete }) {
                   checked={row.sansAnalyse}
                   onChange={(e) => set('sansAnalyse')(e.target.checked)}
                 />
-                Amianté sans analyse
+                {isAsb ? 'Amianté sans analyse' : 'Non amianté sans analyse'}
               </label>
               {row.sansAnalyse && (
                 <select
@@ -125,6 +125,7 @@ function SketchCard({ sketch, onChange, onDelete, onOpen }) {
         <Field label="Page source" value={sketch.page} onChange={set('page')} />
         <Field label="Titre" value={sketch.titre} onChange={set('titre')} className="col-span-2" />
         <Field label="ZPSO associées" value={sketch.zpso} onChange={set('zpso')} className="col-span-2" placeholder="ex. Z1, Z2" />
+        <Field label="Pièces repérées" value={sketch.pieces || ''} onChange={set('pieces')} className="col-span-2" placeholder="ex. CUISINE, CLASSE (×9)" />
         <button type="button" className="btn btn-ghost col-span-2 justify-center text-slate-600" onClick={onDelete}>
           <Trash2 size={15} /> Supprimer
         </button>
@@ -209,7 +210,7 @@ export default function App() {
     let nSketches = 0;
     for (const file of files) {
       try {
-        const res = await extractPdf(file, current);
+        const res = await extractPdf(file, current, (t) => setMessage(t));
         if (!current && res.dossier) {
           current = res.dossier;
           setDossier(res.dossier);
@@ -232,11 +233,24 @@ export default function App() {
     e.target.value = '';
     files.forEach((file) => {
       const reader = new FileReader();
-      reader.onload = () =>
-        setSketches((p) => [
-          ...p,
-          { id: crypto.randomUUID(), dossier, page: '', titre: file.name.replace(/\.[^.]+$/, ''), zpso: '', image: reader.result },
-        ]);
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const k = Math.min(1, 1600 / img.width);
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.round(img.width * k);
+          canvas.height = Math.round(img.height * k);
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          setSketches((p) => [
+            ...p,
+            { id: crypto.randomUUID(), dossier, page: '', titre: file.name.replace(/\.[^.]+$/, ''), zpso: '', pieces: '', image: canvas.toDataURL('image/jpeg', 0.75), w: canvas.width, h: canvas.height },
+          ]);
+        };
+        img.src = reader.result;
+      };
       reader.readAsDataURL(file);
     });
   }
@@ -365,10 +379,13 @@ export default function App() {
 
         {tab === 'croquis' && (
           <section className="space-y-5">
-            <div>
+            <div className="flex flex-wrap gap-2">
               <input ref={imgInput} type="file" accept="image/*" multiple hidden onChange={onAddImage} />
               <button type="button" className="btn btn-primary" onClick={() => imgInput.current.click()}>
                 <ImagePlus size={16} /> Ajouter une image
+              </button>
+              <button type="button" className="btn btn-ghost" disabled={!sketches.length} onClick={() => exportSketchesDocx(sketches, dossier)}>
+                <FileDown size={16} /> Exporter croquis + pièces (.docx)
               </button>
             </div>
             {sketches.length === 0 && (
