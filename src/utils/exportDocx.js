@@ -3,6 +3,7 @@ import {
   BorderStyle,
   Document,
   ExternalHyperlink,
+  ImageRun,
   HeadingLevel,
   Packer,
   PageOrientation,
@@ -46,11 +47,9 @@ const W_16 = [2000, 1900, 900, 1300, 1200, 2000, 1300, 1200, 1400, 2198];
 const W_17 = [2600, 2300, 1100, 2600, 1600, 1300, 1700, 2198];
 
 export function justification(r) {
-  if (r.statut === 'amiante' && r.sansAnalyse) {
-    const base =
-      r.sansAnalyseMode === 'doc'
-        ? 'Présumé amianté sans analyse – document technique'
-        : 'Présumé amianté sans analyse – jugement de l’opérateur';
+  if (r.sansAnalyse) {
+    const via = r.sansAnalyseMode === 'doc' ? 'document technique' : 'jugement de l’opérateur';
+    const base = r.statut === 'amiante' ? `Amianté sans analyse – ${via}` : `Non amianté sans analyse – ${via}`;
     return r.prelevement ? `${base} (${r.prelevement})` : base;
   }
   return r.prelevement || '';
@@ -145,4 +144,39 @@ export async function exportDocx(rows, dossier = '') {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/** Export séparé des croquis : titre, dossier, page, ZPSO, pièces repérées et image. */
+export async function exportSketchesDocx(sketches, dossier = '') {
+  const txt = (t, o = {}) => new TextRun({ text: t, font: 'Calibri', color: '1E293B', ...o });
+  const children = [new Paragraph({ spacing: { after: 240 }, children: [txt(`Croquis et pièces repérées – dossier ${dossier || '—'}`, { bold: true, size: 30 })] })];
+  for (const s of sketches) {
+    children.push(
+      new Paragraph({ heading: HeadingLevel.HEADING_2, spacing: { before: 300, after: 80 }, children: [txt(s.titre || 'Croquis', { bold: true, size: 24 })] }),
+      new Paragraph({ children: [txt(`Dossier : ${s.dossier || '—'}   |   Page source : ${s.page || '—'}   |   ZPSO : ${s.zpso || '—'}`, { size: 20 })] }),
+      new Paragraph({ spacing: { after: 120 }, children: [txt('Pièces repérées : ', { bold: true, size: 20 }), txt(s.pieces || '—', { size: 20 })] })
+    );
+    try {
+      const bytes = Uint8Array.from(atob(s.image.split(',')[1]), (c) => c.charCodeAt(0));
+      const ratio = (s.h || 3) / (s.w || 4);
+      let w = 600;
+      if (w * ratio > 760) w = Math.round(760 / ratio);
+      children.push(new Paragraph({ children: [new ImageRun({ data: bytes, type: 'jpg', transformation: { width: w, height: Math.round(w * ratio) } })] }));
+    } catch (err) {
+      console.warn('Image non exportée', err);
+    }
+  }
+  const doc = new Document({ sections: [{ properties: { page: { margin: { top: 720, bottom: 720, left: 900, right: 900 } } }, children }] });
+  download(await Packer.toBlob(doc), `Croquis_${(dossier || 'dossier').replace(/[^\w\-]+/g, '_')}.docx`);
 }
