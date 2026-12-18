@@ -6,9 +6,8 @@ export function newRow(dossier = '', kind = 'labo') {
     id: crypto.randomUUID(),
     dossier,
     page: '',
-    statut: kind === 'non' ? 'non_amiante' : 'amiante',
-    sansAnalyse: kind === 'sans',
-    sansAnalyseMode: 'operateur', // 'operateur' | 'doc'
+    statut: kind === 'non' ? 'non_amiante' : 'amiante', // 'amiante' | 'non_amiante' | 'a_verifier'
+    mode: kind === 'sans' ? 'operateur' : 'analyse', // 'analyse' | 'operateur' | 'doc'
     materiau: '',
     localisation: '',
     zpso: '',
@@ -16,9 +15,15 @@ export function newRow(dossier = '', kind = 'labo') {
     quantite: '',
     prelevement: '',
     lien: '',
+    reportId: '',
+    prior: false, // la ligne vient d'un rapport antérieur
+    perimetre: 'dans', // 'dans' | 'a_confirmer'
     rapportAnt: '',
     dateAnt: '',
     prelevAnt: '',
+    doublon: '', // '' | 'ok' | 'plan'
+    exclu: false,
+    note: '',
   };
 }
 
@@ -72,22 +77,21 @@ function toLines(segs) {
 function critInfo(t) {
   const m = t.match(/R[ée]f\.?\s*(?:PV)?\s*:?\s*([A-Z]{1,2}\s?\d{1,4}(?:\s*(?:,|;|et|\/)\s*[A-Z]{1,2}\s?\d{1,4})*)/i);
   const code = m ? m[1].replace(/\s*(,|;|et|\/)\s*/gi, ', ').replace(/([A-Za-z])\s(\d)/g, '$1$2').toUpperCase() : '';
-  let mode = 'labo';
+  let mode = 'analyse';
   if (/jugement|op[ée]rateur|d[ée]cision/i.test(t)) mode = 'operateur';
   else if (/document|\bdta\b|dossier technique|information|donneur/i.test(t)) mode = 'doc';
   else if (!code && !/analyse|pr[ée]l[èe]vement/i.test(t)) mode = 'operateur';
   return { code, mode };
 }
 
-function makeRow(dossier, page, statut, materiau, localisation, { code = '', mode = 'labo', fibre = '' } = {}) {
+function makeRow(dossier, page, statut, materiau, localisation, { code = '', mode = 'analyse', fibre = '' } = {}) {
   const r = newRow(dossier, statut === 'amiante' ? 'labo' : 'non');
   r.page = String(page);
   r.materiau = materiau;
   r.localisation = localisation;
   r.fibre = fibre;
   r.prelevement = code;
-  r.sansAnalyse = mode !== 'labo';
-  r.sansAnalyseMode = mode === 'doc' ? 'doc' : 'operateur';
+  r.mode = mode;
   return r;
 }
 
@@ -212,20 +216,33 @@ export function detectDossier(fileName, text = '') {
 
 const SKETCH_TEST = /Planche de\s[\s\S]{0,60}?rep[ée]rage|plan de rep[ée]rage|croquis|plan de masse|Liste des composants pr[ée]sents dans/i;
 
-/** pages : [{ n, segs }]. Retourne { dossier, rows, sketchPages }. */
+const normTxt = (t) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+function mainMeta(text) {
+  const m = text.match(/RAPPORT\s*N°\s*:?\s*\n?\s*([A-Z0-9][A-Z0-9_\-]+)\s*\n?\s*(-?\s*)?([A-Z][A-Z0-9\-]*)?/);
+  let ref = m ? m[1] : '';
+  if (m && m[3] && (/-$/.test(ref) || (m[2] || '').includes('-'))) ref = `${ref.replace(/-+$/, '')}-${m[3]}`;
+  ref = ref.replace(/-+$/, '');
+  const d = text.match(/RAPPORT ETABLI LE\s*:\s*(\d{2}\/\d{2}\/\d{4})/i);
+  const type = /AVANT\s+D[ÉE]MOLITION/i.test(text) ? 'Avant Démolition' : /AVANT\s+TRAVAUX/i.test(text) ? 'Avant Travaux' : /DOSSIER TECHNIQUE AMIANTE/i.test(text) ? 'DTA' : 'Autre';
+  return { ref, date: d ? d[1] : '', type };
+}
+
+/** pages : [{ n, segs }]. Retourne { dossier, rows, sketchPages, reports, scope }. */
 export function analyzePages(pages, fileName, activeDossier = '') {
   const texts = pages.map((p) => p.segs.map((s) => s.text).join('\n'));
   const dossier = detectDossier(fileName, texts.slice(0, 4).join('\n')) || activeDossier;
   const rows = [];
   const ctx = { mode: null, open: false, centers: [167, 331, 455] };
-  let previous = [];
   const sketchPages = [];
+  const bulletins = [];
   pages.forEach((p, i) => {
     const lines = toLines(p.segs.filter((s) => s.y <= HEAD_Y && s.y >= FOOT_Y));
     parseSynthese(p.segs, ctx, dossier, p.n, rows);
     parseDta(lines, dossier, p.n, rows);
-    if (!previous.length) previous = parsePrevious(lines);
     const text = texts[i];
+    const b = text.match(/\b(\d{2}[A-Z]{2}\d{5,})\b/);
+    if (b && /BULLETIN D.ANALYSE/i.test(text) && !/SOMMAIRE/i.test(text)) bulletins.push({ ref: b[1], n: p.n });
     if (!/SOMMAIRE|SANS OBJET/i.test(text) && SKETCH_TEST.test(text)) {
       const plan = text.match(/Liste des composants pr[ée]sents dans\s*:\s*([^\n]+)/i);
       sketchPages.push({
@@ -234,15 +251,39 @@ export function analyzePages(pages, fileName, activeDossier = '') {
       });
     }
   });
-  const prev = previous.find((x) => /dta/i.test(x.type)) || previous[0];
+
+  // Rapports sources : rapport courant (page de garde) + DTA annexé éventuel
+  const meta = mainMeta(texts.slice(0, 3).join('\n'));
+  const main = { id: crypto.randomUUID(), type: meta.type, ref: meta.ref, date: meta.date, organisme: '', courant: true, fichier: fileName };
+  const reports = [main];
+  const di = texts.findIndex((t) => /Date de mise [àa] jour\s*:\s*\d{2}\/\d{2}\/\d{4}/i.test(t));
+  let dta = null;
+  if (di >= 0) {
+    const dm = texts[di].match(/Date de mise [àa] jour\s*:\s*(\d{2}\/\d{2}\/\d{4})/i);
+    const org = texts[di].match(/Copyright\s+([A-Za-z]+)/i);
+    dta = { id: crypto.randomUUID(), type: 'DTA', ref: '', date: dm ? dm[1] : '', organisme: org ? org[1] : '', courant: false, fichier: fileName };
+    reports.push(dta);
+  }
+
+  // Périmètre du repérage courant
+  const sc = texts.join('\n').match(/p[ée]rim[èe]tre de rep[ée]rage\s*:\s*([^\n]+)/i);
+  const scope = sc ? sc[1].trim() : '';
+  const scopeTok = normTxt(scope).split(/[^a-z0-9]+/).filter((t) => t.length >= 4);
+  const only = bulletins.length === 1 ? bulletins[0] : null;
+
   rows.forEach((r) => {
-    if (r._dta && prev) {
-      r.rapportAnt = prev.ref && prev.ref !== '/' ? prev.ref : [prev.type, prev.org].filter(Boolean).join(' ');
-      r.dateAnt = prev.date;
+    if (r._dta && dta) {
+      r.reportId = dta.id;
+      r.prior = true;
+      const t = normTxt(`${r.localisation} ${r.materiau}`);
+      r.perimetre = scopeTok.some((k) => t.includes(k)) ? 'dans' : 'a_confirmer';
+    } else {
+      r.reportId = main.id;
+      if (only && r.mode === 'analyse') r.lien = `Bulletin ${only.ref} (p. ${only.n} du PDF)`;
     }
     delete r._dta;
   });
-  return { dossier, rows, sketchPages };
+  return { dossier, rows, sketchPages, reports, scope };
 }
 
 /* ---------- Pièces des croquis (OCR) ---------- */
@@ -280,7 +321,7 @@ export async function extractPdf(file, activeDossier = '', onProgress = () => {}
     const page = await pdf.getPage(n);
     pages.push({ n, page, segs: buildSegments(await page.getTextContent()) });
   }
-  const { dossier, rows, sketchPages } = analyzePages(pages, file.name, activeDossier);
+  const { dossier, rows, sketchPages, reports, scope } = analyzePages(pages, file.name, activeDossier);
 
   const sketches = [];
   let ocr = null;
@@ -310,5 +351,5 @@ export async function extractPdf(file, activeDossier = '', onProgress = () => {}
     });
   }
   if (ocr) await ocr.terminate();
-  return { dossier, rows, sketches };
+  return { dossier, rows, sketches, reports, scope };
 }

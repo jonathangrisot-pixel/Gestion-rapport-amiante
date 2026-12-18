@@ -3,8 +3,8 @@ import {
   BorderStyle,
   Document,
   ExternalHyperlink,
-  ImageRun,
   HeadingLevel,
+  ImageRun,
   Packer,
   PageOrientation,
   Paragraph,
@@ -15,6 +15,7 @@ import {
   TextRun,
   WidthType,
 } from 'docx';
+import { NP } from './audit.js';
 
 const TITLE_16 = '16. Récapitulatif et estimation des quantités de matériaux ou produits contenant de l’amiante';
 const TITLE_17 = '17. Récapitulatif des matériaux ne contenant pas d’amiante';
@@ -41,19 +42,42 @@ const HEAD_17 = [
   'N° prélèvements antérieur',
   'Lien vers analyse',
 ];
-
-// Largeurs en DXA (A4 paysage, marges 720 → 15 398 utilisables)
 const W_16 = [2000, 1900, 900, 1300, 1200, 2000, 1300, 1200, 1400, 2198];
 const W_17 = [2600, 2300, 1100, 2600, 1600, 1300, 1700, 2198];
 
+/** Texte de la colonne « N° prélèvement ou Justification ». */
 export function justification(r) {
-  if (r.sansAnalyse) {
-    const via = r.sansAnalyseMode === 'doc' ? 'document technique' : 'jugement de l’opérateur';
-    const base = r.statut === 'amiante' ? `Amianté sans analyse – ${via}` : `Non amianté sans analyse – ${via}`;
-    return r.prelevement ? `${base} (${r.prelevement})` : base;
-  }
-  return r.prelevement || '';
+  if (r.statut === 'a_verifier') return 'À vérifier';
+  if (r.mode === 'operateur') return 'Sans objet - jugement personnel';
+  if (r.mode === 'doc') return 'Sans objet - document technique';
+  return r.prelevement || 'Non trouvé';
 }
+
+function common(r, reports) {
+  const rep = reports.find((x) => x.id === r.reportId);
+  const ant = r.prior
+    ? [r.rapportAnt || rep?.ref || NP, r.dateAnt || rep?.date || NP, r.prelevAnt || 'Non trouvé']
+    : [r.rapportAnt || '', r.dateAnt || '', r.prelevAnt || ''];
+  return {
+    mat: r.materiau || NP,
+    loc: r.localisation || NP,
+    zpso: r.zpso || NP,
+    just: justification(r),
+    ant,
+    lien: r.lien || (r.mode === 'analyse' ? 'Non trouvé' : 'Sans objet'),
+  };
+}
+
+export const exportRows16 = (rows, reports) =>
+  rows.filter((r) => !r.exclu && r.statut === 'amiante').map((r) => {
+    const c = common(r, reports);
+    return [c.mat, c.loc, c.zpso, r.fibre || NP, r.quantite || NP, c.just, ...c.ant, c.lien];
+  });
+export const exportRows17 = (rows, reports) =>
+  rows.filter((r) => !r.exclu && r.statut === 'non_amiante').map((r) => {
+    const c = common(r, reports);
+    return [c.mat, c.loc, c.zpso, c.just, ...c.ant, c.lien];
+  });
 
 const border = { style: BorderStyle.SINGLE, size: 4, color: 'CBD5E1' };
 const borders = { top: border, bottom: border, left: border, right: border };
@@ -76,43 +100,27 @@ function cell(text, width, header = false) {
 }
 
 function buildTable(headers, widths, dataRows) {
-  const head = new TableRow({
-    tableHeader: true,
-    children: headers.map((h, i) => cell(h, widths[i], true)),
-  });
-  const body = dataRows.map((values) => new TableRow({ children: values.map((v, i) => cell(v, widths[i])) }));
-  return new Table({
-    width: { size: widths.reduce((a, b) => a + b, 0), type: WidthType.DXA },
-    columnWidths: widths,
-    rows: [head, ...body],
-  });
+  const head = new TableRow({ tableHeader: true, children: headers.map((h, i) => cell(h, widths[i], true)) });
+  const body = dataRows.map((values) => new TableRow({ cantSplit: true, children: values.map((v, i) => cell(v, widths[i])) }));
+  return new Table({ width: { size: widths.reduce((a, b) => a + b, 0), type: WidthType.DXA }, columnWidths: widths, rows: [head, ...body] });
 }
 
-export async function exportDocx(rows, dossier = '') {
-  const asbestos = rows.filter((r) => r.statut === 'amiante');
-  const clean = rows.filter((r) => r.statut === 'non_amiante');
+function download(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const safe = (d) => (d || 'dossier').replace(/[^\w\-]+/g, '_');
 
-  const t16 = buildTable(
-    HEAD_16,
-    W_16,
-    asbestos.map((r) => [
-      r.materiau, r.localisation, r.zpso, r.fibre, r.quantite, justification(r),
-      r.rapportAnt, r.dateAnt, r.prelevAnt, r.lien,
-    ])
-  );
-  const t17 = buildTable(
-    HEAD_17,
-    W_17,
-    clean.map((r) => [r.materiau, r.localisation, r.zpso, justification(r), r.rapportAnt, r.dateAnt, r.prelevAnt, r.lien])
-  );
-
+/** Export principal : exactement deux tableaux, A4 paysage. */
+export async function exportDocx(rows, reports, dossier = '') {
   const title = (text) =>
-    new Paragraph({
-      heading: HeadingLevel.HEADING_2,
-      spacing: { before: 200, after: 160 },
-      children: [new TextRun({ text, bold: true, size: 26, color: '1E293B', font: 'Calibri' })],
-    });
-
+    new Paragraph({ heading: HeadingLevel.HEADING_2, spacing: { before: 200, after: 160 }, children: [new TextRun({ text, bold: true, size: 26, color: '1E293B', font: 'Calibri' })] });
   const doc = new Document({
     creator: 'Gestion Amiante',
     title: `Récapitulatifs amiante ${dossier}`.trim(),
@@ -126,35 +134,15 @@ export async function exportDocx(rows, dossier = '') {
         },
         children: [
           title(TITLE_16),
-          t16,
+          buildTable(HEAD_16, W_16, exportRows16(rows, reports)),
           new Paragraph({ alignment: AlignmentType.LEFT, spacing: { after: 240 }, children: [] }),
           title(TITLE_17),
-          t17,
+          buildTable(HEAD_17, W_17, exportRows17(rows, reports)),
         ],
       },
     ],
   });
-
-  const blob = await Packer.toBlob(doc);
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `Amiante_${(dossier || 'dossier').replace(/[^\w\-]+/g, '_')}.docx`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
-}
-
-function download(blob, name) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = name;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  download(await Packer.toBlob(doc), `Amiante_${safe(dossier)}.docx`);
 }
 
 /** Export séparé des croquis : titre, dossier, page, ZPSO, pièces repérées et image. */
@@ -178,5 +166,5 @@ export async function exportSketchesDocx(sketches, dossier = '') {
     }
   }
   const doc = new Document({ sections: [{ properties: { page: { margin: { top: 720, bottom: 720, left: 900, right: 900 } } }, children }] });
-  download(await Packer.toBlob(doc), `Croquis_${(dossier || 'dossier').replace(/[^\w\-]+/g, '_')}.docx`);
+  download(await Packer.toBlob(doc), `Croquis_${safe(dossier)}.docx`);
 }
