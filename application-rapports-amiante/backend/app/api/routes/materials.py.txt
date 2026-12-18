@@ -1,0 +1,89 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.models.entities import MaterialRecord, SourceReport
+from app.schemas.material import MaterialUpdate
+
+router = APIRouter(prefix="/materials", tags=["Materials"])
+
+
+@router.get("/reports/{report_id}")
+def list_materials(
+    report_id: str,
+    db: Session = Depends(get_db),
+):
+    report = db.get(SourceReport, report_id)
+
+    if report is None:
+        raise HTTPException(404, "Rapport introuvable.")
+
+    materials = db.scalars(
+        select(MaterialRecord)
+        .where(MaterialRecord.report_id == report_id)
+        .order_by(MaterialRecord.source_page)
+    ).all()
+
+    return [
+        {
+            "id": item.id,
+            "report_id": item.report_id,
+            "material_label": item.material_label,
+            "material_type": item.material_type,
+            "status": item.status.value,
+            "conclusion_mode": item.conclusion_mode.value,
+            "justification": item.justification,
+            "sample_number": item.sample_number,
+            "laboratory_reference": item.laboratory_reference,
+            "technical_document_reference": item.technical_document_reference,
+            "operator_mention": item.operator_mention,
+            "building": item.building,
+            "floor": item.floor,
+            "zone": item.zone,
+            "room": item.room,
+            "dossier_number": item.dossier_number,
+            "report_date": item.report_date,
+            "source_page": item.source_page,
+            "source_excerpt": item.source_excerpt,
+            "source_pages": item.source_pages,
+            "confidence": item.confidence,
+            "uncertainty_reasons": item.uncertainty_reasons,
+            "manually_validated": item.manually_validated,
+        }
+        for item in materials
+    ]
+
+
+@router.patch("/{material_id}")
+def update_material(
+    material_id: str,
+    payload: MaterialUpdate,
+    db: Session = Depends(get_db),
+):
+    material = db.get(MaterialRecord, material_id)
+
+    if material is None:
+        raise HTTPException(404, "Matériau introuvable.")
+
+    changes = payload.model_dump(exclude_unset=True)
+
+    for field, value in changes.items():
+        if field in {"status", "conclusion_mode"} and value is not None:
+            setattr(material, field, value)
+        else:
+            setattr(material, field, value)
+
+    if payload.manually_validated is True:
+        material.manually_validated = True
+
+    db.commit()
+    db.refresh(material)
+
+    return {
+        "id": material.id,
+        "material_label": material.material_label,
+        "status": material.status.value,
+        "conclusion_mode": material.conclusion_mode.value,
+        "manually_validated": material.manually_validated,
+    }

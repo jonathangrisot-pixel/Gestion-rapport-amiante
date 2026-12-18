@@ -1,0 +1,40 @@
+import hashlib
+import re
+import uuid
+from pathlib import Path
+
+
+def safe_filename(filename: str) -> str:
+    name = Path(filename).name
+    name = re.sub(r"[^a-zA-Z0-9._-]", "_", name)
+    name = re.sub(r"_+", "_", name)
+    return name[:200] or "document.pdf"
+
+
+def generate_storage_filename(original_filename: str) -> str:
+    suffix = Path(original_filename).suffix.lower()
+
+    if suffix != ".pdf":
+        raise ValueError("Seuls les fichiers PDF sont acceptés.")
+
+    return f"{uuid.uuid4().hex}.pdf"
+
+
+def calculate_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def ensure_within_directory(path: Path, directory: Path) -> Path:
+    resolved_path = path.resolve()
+    resolved_directory = directory.resolve()
+
+    if not resolved_path.is_relative_to(resolved_directory):
+        raise ValueError("Chemin de fichier non autorisé.")
+
+    return resolved_path

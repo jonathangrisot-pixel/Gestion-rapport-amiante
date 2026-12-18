@@ -1,0 +1,109 @@
+from pathlib import Path
+
+import fitz
+
+from app.core.config import settings
+
+
+class PDFProcessingError(Exception):
+    pass
+
+
+class PDFRenderer:
+    def __init__(self) -> None:
+        self.dpi = settings.pdf_render_dpi
+        self.image_format = settings.pdf_render_format.lower()
+
+    def open(self, pdf_path: Path) -> fitz.Document:
+        if not pdf_path.exists():
+            raise PDFProcessingError(f"PDF introuvable : {pdf_path}")
+
+        if pdf_path.suffix.lower() != ".pdf":
+            raise PDFProcessingError("Le fichier fourni n'est pas un PDF.")
+
+        try:
+            document = fitz.open(str(pdf_path))
+        except Exception as exc:
+            raise PDFProcessingError(f"PDF illisible : {exc}") from exc
+
+        if document.is_encrypted:
+            document.close()
+            raise PDFProcessingError(
+                "PDF protégé par mot de passe : déverrouillage nécessaire."
+            )
+
+        if document.page_count == 0:
+            document.close()
+            raise PDFProcessingError("Le PDF ne contient aucune page.")
+
+        return document
+
+    def render_page(
+        self,
+        document: fitz.Document,
+        page_number: int,
+        destination: Path,
+    ) -> Path:
+        if page_number < 1 or page_number > document.page_count:
+            raise PDFProcessingError("Numéro de page hors limites.")
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        page = document.load_page(page_number - 1)
+
+        scale = self.dpi / 72
+        matrix = fitz.Matrix(scale, scale)
+
+        pixmap = page.get_pixmap(
+            matrix=matrix,
+            alpha=False,
+            colorspace=fitz.csRGB,
+        )
+
+        extension = "jpg" if self.image_format in {"jpg", "jpeg"} else "png"
+        output_path = destination.with_suffix(f".{extension}")
+
+        pixmap.save(str(output_path))
+
+        return output_path
+
+    @staticmethod
+    def extract_page_text(
+        document: fitz.Document,
+        page_number: int,
+    ) -> str:
+        page = document.load_page(page_number - 1)
+        return page.get_text("text", sort=True).strip()
+
+    def render_all(
+        self,
+        pdf_path: Path,
+        destination: Path,
+    ) -> list[dict]:
+        document = self.open(pdf_path)
+        results = []
+
+        try:
+            for page_number in range(1, document.page_count + 1):
+                image_path = destination / f"page_{page_number:05d}"
+
+                rendered = self.render_page(
+                    document,
+                    page_number,
+                    image_path,
+                )
+
+                results.append(
+                    {
+                        "page_number": page_number,
+                        "text": self.extract_page_text(document, page_number),
+                        "image_path": str(rendered),
+                    }
+                )
+        finally:
+            document.close()
+
+        return results
+
+
+pdf_renderer = PDFRenderer()

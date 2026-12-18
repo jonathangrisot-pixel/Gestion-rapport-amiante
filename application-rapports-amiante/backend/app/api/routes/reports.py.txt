@@ -1,0 +1,214 @@
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.constants import ProcessingStatus, ReportType
+from app.db.session import get_db
+from app.models.entities import PageArtifact, Project, SourceReport
+from app.schemas.report import ReportProgress, ReportRead
+from app.services.pdf_pipeline import PDFPipeline
+from app.services.pdf_renderer import PDFProcessingError, pdf_renderer
+from app.utils.files import (
+    calculate_sha256,
+    generate_storage_filename,
+    safe_filename,
+)
+
+router = APIRouter(prefix="/reports", tags=["Reports"])
+
+
+@router.post("/projects/{project_id}/upload", response_model=ReportRead)
+async def upload_report(
+    project_id: str,
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    project = db.get(Project, project_id)
+
+    if project is None:
+        raise HTTPException(404, "Projet introuvable.")
+
+    original_filename = safe_filename(file.filename or "document.pdf")
+
+    if Path(original_filename).suffix.lower() != ".pdf":
+        raise HTTPException(400, "Seuls les PDF sont acceptés.")
+
+    project_dir = settings.storage_root / "projects" / project_id / "uploads"
+    project_dir.mkdir(parents=True, exist_ok=True)
+
+    stored_filename = generate_storage_filename(original_filename)
+    destination = project_dir / stored_filename
+
+    size = 0
+    maximum_size = settings.pdf_upload_max_mb * 1024 * 1024
+
+    try:
+        with destination.open("wb") as output:
+            while chunk := await file.read(1024 * 1024):
+                size += len(chunk)
+
+                if size > maximum_size:
+                    raise HTTPException(
+                        413,
+                        "Le PDF dépasse la taille maximale autorisée.",
+                    )
+
+                output.write(chunk)
+
+        document = pdf_renderer.open(destination)
+
+        try:
+            page_count = document.page_count
+        finally:
+            document.close()
+
+        report = SourceReport(
+            project_id=project_id,
+            original_filename=original_filename,
+            stored_filename=stored_filename,
+            file_path=str(destination.resolve()),
+            file_sha256=calculate_sha256(destination),
+            page_count=page_count,
+            status=ProcessingStatus.PENDING,
+        )
+
+        db.add(report)
+        db.commit()
+        db.refresh(report)
+
+        return report
+
+    except HTTPException:
+        destination.unlink(missing_ok=True)
+        raise
+
+    except (PDFProcessingError, Exception) as exc:
+        destination.unlink(missing_ok=True)
+        db.rollback()
+        raise HTTPException(
+            400,
+            f"Import PDF impossible : {exc}",
+        ) from exc
+
+
+@router.get("/projects/{project_id}", response_model=list[ReportRead])
+def list_reports(
+    project_id: str,
+    db: Session = Depends(get_db),
+):
+    project = db.get(Project, project_id)
+
+    if project is None:
+        raise HTTPException(404, "Projet introuvable.")
+
+    return list(
+        db.scalars(
+            select(SourceReport)
+            .where(SourceReport.project_id == project_id)
+            .order_by(SourceReport.created_at.desc())
+        ).all()
+    )
+
+
+@router.get("/{report_id}", response_model=ReportRead)
+def get_report(
+    report_id: str,
+    db: Session = Depends(get_db),
+):
+    report = db.get(SourceReport, report_id)
+
+    if report is None:
+        raise HTTPException(404, "Rapport introuvable.")
+
+    return report
+
+
+@router.post("/{report_id}/process")
+async def process_report(
+    report_id: str,
+    db: Session = Depends(get_db),
+):
+    pipeline = PDFPipeline(db)
+
+    try:
+        return await pipeline.run_all(report_id)
+
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            500,
+            f"Erreur de traitement : {exc}",
+        ) from exc
+
+
+@router.post("/{report_id}/retry-failed")
+async def retry_failed_pages(
+    report_id: str,
+    db: Session = Depends(get_db),
+):
+    report = db.get(SourceReport, report_id)
+
+    if report is None:
+        raise HTTPException(404, "Rapport introuvable.")
+
+    pipeline = PDFPipeline(db)
+
+    try:
+        return await pipeline.retry_failed_pages(report_id)
+
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(
+            500,
+            f"Erreur pendant la reprise : {exc}",
+        ) from exc
+
+
+@router.get("/{report_id}/progress", response_model=ReportProgress)
+def get_progress(
+    report_id: str,
+    db: Session = Depends(get_db),
+):
+    report = db.get(SourceReport, report_id)
+
+    if report is None:
+        raise HTTPException(404, "Rapport introuvable.")
+
+    pages = list(
+        db.scalars(
+            select(PageArtifact).where(
+                PageArtifact.report_id == report_id
+            )
+        ).all()
+    )
+
+    completed = sum(
+        page.extraction_status == ProcessingStatus.COMPLETED
+        for page in pages
+    )
+
+    failed = sum(
+        page.extraction_status == ProcessingStatus.FAILED
+        for page in pages
+    )
+
+    pending = max(0, report.page_count - completed - failed)
+
+    progress = (
+        completed / report.page_count * 100
+        if report.page_count
+        else 0
+    )
+
+    return ReportProgress(
+        report_id=report_id,
+        total_pages=report.page_count,
+        completed_pages=completed,
+        failed_pages=failed,
+        pending_pages=pending,
+        progress_percent=round(progress, 2),
+        status=report.status,
+    )
