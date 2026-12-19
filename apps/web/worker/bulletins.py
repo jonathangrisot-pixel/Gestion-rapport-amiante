@@ -1,0 +1,168 @@
+"""Lecture des bulletins d'analyse du laboratoire et rapprochement avec les lignes du tableau.
+
+Un bulletin (une page par échantillon, ex. CARSO) donne : la référence client (qui se termine par le
+n° d'échantillon du repérage, « …_39 - 41/88 » ou « 14300361 / F1 - 1/6 »), la localisation, la nature
+du matériau et le résultat « Présence/Absence d'AMIANTE : POSITIF / NEGATIF ».
+
+Rien n'est inventé : un bulletin n'est retenu que si son résultat est lisible, et une ligne du tableau
+n'est rattachée à un bulletin que par son n° d'échantillon, ou à défaut par une correspondance
+localisation + nature sans ambiguïté.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from .text_utils import norm, norm_ref
+
+_REF = re.compile(r"R[ée]f[ée]rence\s+client\s*:?\s*([^\n]+)", re.IGNORECASE)
+_LOC = re.compile(r"Localisation\s*:?\s*([^\n]+)", re.IGNORECASE)
+_NAT = re.compile(r"Nature\s+de\s+l['’]?\s*[ée]chantillon\s*:?\s*\|?\s*([^\n]+)", re.IGNORECASE)
+_RESULT = re.compile(
+    r"Pr[ée]sence\s*/\s*Absence\s+d['’]?\s*AMIANTE\s*:?\s*\|?\s*"
+    r"(POSITIF|N[ÉE]GATIF|Pr[ée]sence|Absence|Non\s+d[ée]tect[ée]e?)",
+    re.IGNORECASE,
+)
+# « …_39 - 41/88 », « … / F1 - 1/6 », « …_GS CHAMBORD._8 - 4/88 »
+_SAMPLE_ID = re.compile(r"[_/.\s]\s*([A-Z]{0,3}\d{1,4}[A-Z]?)\s*-\s*\d+\s*/\s*\d+\s*$", re.IGNORECASE)
+
+# Mots sans valeur pour comparer une localisation / une nature
+# « Résultat d'analyse E57 », « idem E3 », « DITO E30 » : la ligne reprend le résultat d'un autre échantillon
+_DITO_REF = re.compile(r"(?:r[ée]sultat\s+d['’]?\s*analyse|idem|dito)\s+(?:idem\s+|dito\s+)?E\s?(\d{1,4})\b", re.IGNORECASE)
+
+_STOP = {
+    "rez", "de", "chaussee", "rdc", "et", "la", "le", "les", "des", "du", "d", "l", "a", "au", "aux",
+    "en", "sur", "sous", "niveau", "partie", "ecole", "batiment", "site", "non", "specifie",
+}
+
+
+@dataclass
+class Bulletin:
+    page: int
+    sample_id: str | None
+    location: str
+    nature: str
+    status: str            # AMIANTE / NON_AMIANTE
+    results: list[str] = field(default_factory=list)
+
+    @property
+    def label(self) -> str:
+        sample = f"échantillon {self.sample_id}" if self.sample_id else "échantillon sans n°"
+        return f"{sample} — {self.location or 'localisation non précisée'} — {self.nature or 'nature non précisée'}"
+
+
+def _clean(value: str | None) -> str:
+    return re.sub(r"\s{2,}", " ", (value or "").strip(" |:\t")).strip()
+
+
+def parse_bulletin(page: int, text: str) -> Bulletin | None:
+    """Bulletin d'analyse lisible sur la page, sinon None (résultat absent = pas de bulletin)."""
+    results = [m.group(1) for m in _RESULT.finditer(text or "")]
+    if not results:
+        return None
+    positive = [r for r in results if re.match(r"positif|pr[ée]sence", r, re.IGNORECASE)]
+    status = "AMIANTE" if positive else "NON_AMIANTE"
+
+    ref = _REF.search(text)
+    sample_id = None
+    if ref:
+        m = _SAMPLE_ID.search(_clean(ref.group(1)))
+        sample_id = m.group(1).upper() if m else None
+    loc = _LOC.search(text)
+    nat = _NAT.search(text)
+    return Bulletin(
+        page=page,
+        sample_id=sample_id,
+        location=_clean(loc.group(1)) if loc else "",
+        nature=_clean(nat.group(1)) if nat else "",
+        status=status,
+        results=results,
+    )
+
+
+def _tokens(value: str | None) -> set[str]:
+    words = re.split(r"[^a-z0-9]+", norm(value))
+    out = set()
+    for w in words:
+        if not w or w in _STOP:
+            continue
+        # « M06 » = « M6 », « E09 » = « E9 »
+        w = re.sub(r"^([a-z]{1,2})0+(\d)", r"\1\2", w)
+        out.add(w)
+    return out
+
+
+def sample_ids_of(material: dict) -> set[str]:
+    """N° d'échantillon portés par une ligne (n° de prélèvement et n° d'analyse « 12, 13 »)."""
+    ids = set()
+    for value in (material.get("sample_ref"), material.get("lab_ref")):
+        for part in re.split(r"[,;\s]+", value or ""):
+            if norm_ref(part):
+                ids.add(norm_ref(part))
+    return ids
+
+
+def match_score(bulletin: Bulletin, material: dict) -> float:
+    """Ressemblance localisation + nature entre un bulletin et une ligne (0..1).
+
+    La nature du bulletin doit être entièrement retrouvée dans la ligne, sinon le score est nul. Le score
+    compare ensuite la localisation du bulletin (pièce + précision, « NIVEAU SALLE E16 », couleur…) aux
+    mots de la ligne, en pénalisant les mots de pièce de la ligne absents du bulletin.
+    """
+    material_words = _tokens(" ".join(
+        str(material.get(k) or "") for k in ("room", "location", "material", "material_type", "source_excerpt")
+    ))
+    nature = _tokens(bulletin.nature)
+    if not nature or not nature <= material_words:
+        return 0.0
+    location = _tokens(bulletin.location)
+    room = _tokens(material.get("room"))
+    if not location:
+        return 0.0
+    return len(location & material_words) / len(location | room)
+
+
+FUZZY_MIN_SCORE = 0.66
+FUZZY_MIN_MARGIN = 0.15
+
+
+def match_bulletins(bulletins: list[Bulletin], materials: list[dict]) -> dict[str, tuple[Bulletin, str]]:
+    """Rattache chaque ligne à au plus un bulletin.
+
+    Retourne {material_id: (bulletin, mode)} avec mode « numero » (n° d'échantillon de la ligne), « renvoi »
+    (la ligne renvoie au résultat d'un autre échantillon : « idem E3 ») ou « localisation » (pièce + nature).
+    """
+    by_id: dict[str, list[Bulletin]] = {}
+    for b in bulletins:
+        if b.sample_id:
+            by_id.setdefault(norm_ref(b.sample_id), []).append(b)
+
+    matches: dict[str, tuple[Bulletin, str]] = {}
+    for m in materials:
+        hits = [b for sid in sample_ids_of(m) for b in by_id.get(sid, [])]
+        if len({b.page for b in hits}) == 1:
+            matches[m["id"]] = (hits[0], "numero")
+
+    for m in materials:
+        if m["id"] in matches or sample_ids_of(m):
+            continue
+        cited = {norm_ref(x) for x in _DITO_REF.findall(m.get("source_excerpt") or "")}
+        hits = [b for sid in cited for b in by_id.get(sid, [])]
+        if len({b.page for b in hits}) == 1:
+            matches[m["id"]] = (hits[0], "renvoi")
+
+    used_by_number = {b.page for b, how in matches.values() if how == "numero"}
+    for m in materials:
+        if m["id"] in matches or sample_ids_of(m):
+            continue  # une ligne numérotée sans bulletin du même n° n'est pas rattachée au hasard
+        scored = sorted(
+            ((match_score(b, m), b) for b in bulletins if b.page not in used_by_number),
+            key=lambda sb: sb[0],
+            reverse=True,
+        )
+        if not scored or scored[0][0] < FUZZY_MIN_SCORE:
+            continue
+        if len(scored) > 1 and scored[0][0] - scored[1][0] < FUZZY_MIN_MARGIN:
+            continue  # deux bulletins possibles : on ne choisit pas
+        matches[m["id"]] = (scored[0][1], "localisation")
+    return matches

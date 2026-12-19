@@ -411,6 +411,7 @@ def rows_to_materials(rows: list[TableRow]) -> list[dict[str, Any]]:
             "source_excerpt": r.excerpt,
             "uncertain_fields": sorted(uncertain),
             "_section": r.section_title,
+            "_survey_date": r.cells.get("survey_date"),
             "_annotations": r.annotations,
             "_struck": r.struck,
         })

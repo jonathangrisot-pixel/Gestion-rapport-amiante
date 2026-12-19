@@ -17,6 +17,8 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
+from ..bulletins import match_bulletins, parse_bulletin
+from .heuristics import PROSE
 from ..context import WorkerContext
 from ..pdf_utils import open_pdf, render_png
 from ..text_utils import (
@@ -26,6 +28,8 @@ from ..text_utils import (
     detect_status,
     norm,
     norm_ref,
+    plausible_room,
+    room_key,
     shorten,
     similarity,
     text_contains,
@@ -98,6 +102,22 @@ def _ranges(numbers: list[int]) -> str:
     return "pages " + ", ".join(parts)
 
 
+def _without_prose(text: str) -> str:
+    """Retire les phrases de commentaire (et leur suite sur la ligne d'après) avant de chercher des références."""
+    kept: list[str] = []
+    in_sentence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if PROSE.search(stripped):
+            in_sentence = not stripped.endswith(".")
+            continue
+        if in_sentence:
+            in_sentence = not stripped.endswith(".")
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
     by_page: dict[int, list[dict[str, Any]]] = {}
     for m in materials:
@@ -108,7 +128,8 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
     for p in pages:
         n = p["page_number"]
         text = _page_text(p)
-        refs = find_sample_refs(text)
+        # Les références citées dans une phrase de commentaire ne sont pas des lignes de tableau
+        refs = find_sample_refs(_without_prose(text))
         if (p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs
                 and not VISITED_PARTS_PATTERN.search(text)):
             audit.add("lignes_non_extraites", "critical",
@@ -156,7 +177,125 @@ def _check_refs(audit: Audit, materials: list[dict[str, Any]]) -> None:
                       pages[0] if pages else None)
 
 
-def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> int:
+_RESOLVED_BY_BULLETIN = {"status", "sample_ref", "lab_ref", "conclusion_mode", "material"}
+
+
+def _common_room_prefix(names: list[str]) -> list[str]:
+    """Mots répétés en tête de la plupart des pièces (« école Chambord Salle M19 ») : nom du site, pas de la pièce."""
+    split = [n.split() for n in names if n]
+    if len(split) < 4:
+        return []
+    prefix: list[str] = []
+    for i in range(3):
+        words = [w[i] for w in split if len(w) > i + 1]
+        if not words:
+            break
+        keys = [room_key(w) for w in words]
+        top = max(set(keys), key=keys.count)
+        if keys.count(top) < 0.6 * len(split) or top in ("salle", "salles", "bureau", "sanitaires"):
+            break
+        prefix.append(top)
+    return prefix
+
+
+def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
+    """Une pièce par nom dans un rapport : retire le nom du site répété en tête, puis les doublons."""
+    rooms = ctx.db.select("rooms", "id, name, source_page, created_at", document_id=document["id"])
+    rooms.sort(key=lambda r: (r.get("source_page") or 10**6, r.get("created_at") or ""))
+    prefix = _common_room_prefix([r["name"] for r in rooms])
+    seen: set[str] = set()
+    remove: list[str] = []
+    for r in rooms:
+        words = r["name"].split()
+        n = 0  # (le nom du site peut n'être repris qu'en partie : « Chambord Salle Rased »)
+        while n < len(words) - 1 and room_key(words[n]) in prefix:
+            n += 1
+        name = " ".join(words[n:]) if n else r["name"]
+        key = room_key(name)
+        if key in seen or not plausible_room(name):
+            remove.append(r["id"])
+            continue
+        seen.add(key)
+        if name != r["name"]:
+            ctx.db.table("rooms").update({"name": name}).eq("id", r["id"]).execute()
+    for i in range(0, len(remove), 100):
+        ctx.db.table("rooms").delete().in_("id", remove[i:i + 100]).execute()
+    return len(remove)
+
+
+def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]],
+                     materials: list[dict[str, Any]]) -> tuple[set[str], set[int]]:
+    """Recoupe chaque ligne avec son bulletin d'analyse. Retourne (lignes rattachées, pages bulletin)."""
+    bulletins = []
+    for p in pages:
+        b = parse_bulletin(p["page_number"], _page_text(p))
+        if b is not None:
+            bulletins.append(b)
+    if not bulletins:
+        return set(), set()
+    ocr_pages = {p["page_number"] for p in pages if p.get("text_source") == "ocr"}
+    candidates = [m for m in materials if m["conclusion_mode"] in ("ANALYSE", "A_VERIFIER")]
+    matches = match_bulletins(bulletins, candidates)
+    by_id = {m["id"]: m for m in candidates}
+
+    for material_id, (b, how) in matches.items():
+        m = by_id[material_id]
+        table_status = m["status"]
+        lab_ref = m.get("lab_ref") or b.sample_id
+        how_txt = {
+            "numero": "n° d'échantillon",
+            "renvoi": f"renvoi de la ligne à l'échantillon {b.sample_id}",
+        }.get(how, "localisation et nature identiques")
+        source = f"bulletin d'analyse page {b.page} ({b.label} : {', '.join(b.results)})"
+        uncertain = [f for f in (m.get("uncertain_fields") or []) if f not in _RESOLVED_BY_BULLETIN]
+        update: dict[str, Any] = {"conclusion_mode": "ANALYSE", "lab_ref": lab_ref,
+                                  "justification_ref": f"Bulletin d'analyse p. {b.page}"}
+        if table_status == b.status:
+            update.update({
+                "justification": f"Résultat confirmé par le {source}, rattaché par {how_txt}",
+                "uncertain_fields": uncertain,
+                "confidence": 0.95,
+            })
+        elif table_status == "A_VERIFIER":
+            # Rattachement par n° : le mot POSITIF / NEGATIF du bulletin suffit, même lu par OCR
+            from_ocr = b.page in ocr_pages and how == "localisation"
+            update.update({
+                "status": b.status,
+                "justification": f"Statut repris du {source}, rattaché par {how_txt}",
+                "uncertain_fields": uncertain + (["status"] if from_ocr else []),
+            })
+            audit.add("champ_non_precise", "warning" if from_ocr else "info",
+                      f"Statut complété depuis le bulletin page {b.page} : {b.status}"
+                      + (" (bulletin scanné lu par OCR, à confirmer)" if from_ocr else ""),
+                      b.page, b.label, material_id)
+        else:
+            update.update({
+                "status": "A_VERIFIER",
+                "justification": f"Contradiction : tableau {table_status}, {source}",
+                "uncertain_fields": uncertain + ["status"],
+            })
+            audit.add("contradiction_bulletin", "critical",
+                      f"Le tableau indique {table_status} mais le bulletin page {b.page} indique {b.status} : "
+                      "statut à trancher", m.get("source_page"), f"{m.get('source_excerpt') or ''} | {b.label}",
+                      material_id)
+        ctx.db.table("materials").update(update).eq("id", material_id).execute()
+
+    matched_pages = {b.page for b, _ in matches.values()}
+    for b in bulletins:
+        if b.page in matched_pages:
+            continue
+        positive = b.status == "AMIANTE"
+        audit.add("bulletin_sans_ligne", "critical" if positive else "warning",
+                  f"Bulletin d'analyse page {b.page} ({b.label} : {b.status}) sans ligne correspondante dans le tableau"
+                  + (" : matériau amianté à reprendre" if positive else " : vérifier qu'il ne manque pas une ligne"),
+                  b.page, b.label)
+    return set(matches), {b.page for b in bulletins}
+
+
+def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]],
+               matched: set[str] | None = None, bulletin_pages: set[int] | None = None) -> int:
+    matched = matched or set()
+    bulletin_pages = bulletin_pages or set()
     lab_pages = [p for p in pages if p["is_lab_page"]]
     if not lab_pages:
         return 0
@@ -171,7 +310,7 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
 
     for m in materials:
         ref = m.get("sample_ref")
-        if not ref or m["conclusion_mode"] not in ("ANALYSE", "A_VERIFIER"):
+        if m["id"] in matched or not ref or m["conclusion_mode"] not in ("ANALYSE", "A_VERIFIER"):
             continue
         hits = [(n, t) for n, t in lab_text.items() if text_contains(t, ref)]
         if not hits and len(norm_ref(ref)) >= 2:
@@ -209,6 +348,8 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
                 break
 
     for n, t in lab_text.items():
+        if n in bulletin_pages:
+            continue  # bulletin lu et recoupé par _check_bulletins
         # Seules les lignes de résultat comptent (pas les références de normes ou de décrets)
         result_lines = "\n".join(l for l in t.splitlines() if RESULT_LINE.search(l))
         for ref in sorted(set(find_sample_refs(result_lines))):
@@ -227,12 +368,18 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
 
 
 def _check_required(audit: Audit, materials: list[dict[str, Any]]) -> None:
+    # Un DTA récapitule des repérages antérieurs sans dire, ligne par ligne, comment chaque matériau a été
+    # conclu : une seule note pour le document plutôt qu'une alerte par ligne.
+    is_dta = audit.document.get("report_type") == "DTA"
+    dta_without_mode = 0
     for m in materials:
         mode, status = m["conclusion_mode"], m["status"]
         missing: list[str] = []
-        if status == "A_VERIFIER":
-            missing.append("statut")
-        if mode == "A_VERIFIER":
+        if status == "A_VERIFIER" and not (m.get("justification") or "").startswith("Contradiction"):
+            missing.append("statut")  # (une contradiction tableau / bulletin a déjà sa propre alerte)
+        if mode == "A_VERIFIER" and is_dta:
+            dta_without_mode += 1
+        elif mode == "A_VERIFIER":
             missing.append("mode de conclusion")
         if mode == "ANALYSE" and not (m.get("sample_ref") or m.get("lab_ref")):
             missing.append("n° de prélèvement / labo")
@@ -243,6 +390,10 @@ def _check_required(audit: Audit, materials: list[dict[str, Any]]) -> None:
         if missing:
             audit.add("champ_non_precise", "warning", "Non précisé : " + ", ".join(missing),
                       m.get("source_page"), m.get("source_excerpt"), m["id"])
+    if dta_without_mode:
+        audit.add("metadonnees", "info",
+                  f"Le DTA n'indique pas le mode de conclusion (analyse, jugement…) de {dta_without_mode} matériau(x) : "
+                  "il figure dans les rapports de repérage d'origine")
 
 
 def _check_chronology(audit: Audit, ctx: WorkerContext) -> None:
@@ -413,7 +564,9 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     ctx.keepalive()
     _check_pages(audit, pages, materials)
     _check_refs(audit, materials)
-    completed = _check_lab(audit, ctx, pages, materials)
+    _dedupe_rooms(ctx, document)
+    matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
+    completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages)
     materials = db.select(
         "materials",
         "id, material, room, location, sample_ref, lab_ref, status, conclusion_mode, justification, justification_ref, "

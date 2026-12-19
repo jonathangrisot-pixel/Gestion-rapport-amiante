@@ -8,7 +8,6 @@ from ..text_utils import (
     NEGATIVE,
     NON_PRECISE,
     POSITIVE,
-    ROOM_HINT,
     find_sample_refs,
     TECH_DOC,
     JUDGEMENT,
@@ -73,6 +72,10 @@ def _first_ref(line: str) -> str | None:
     return refs[0] if refs else None
 
 
+# Verbes conjugués typiques des phrases de conclusion, absents des cellules de tableau
+PROSE = re.compile(r"\b(?:a|ont|est|sont)\s+(?:été|ete)\b|\bil\s+(?:est|convient)\b|\bnous\s+\w+ons\b", re.IGNORECASE)
+
+
 def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[str, Any]]:
     """Une ligne de texte contenant un statut explicite (et/ou une référence de prélèvement) = un matériau candidat."""
     if is_lab_page:
@@ -111,6 +114,9 @@ def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[st
         if len(joined) > 220 and not ref:
             i += 1
             continue  # paragraphe de texte, pas une ligne de tableau
+        if PROSE.search(joined):
+            i += 1
+            continue  # phrase de conclusion (« a été analysé positif… ») : pas une ligne de tableau
         material = _clean_material(joined, ref, room)
         uncertain = ["material_type", "lab_ref"]
         if not material:
@@ -147,27 +153,3 @@ def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[st
         )
         i += 1
     return rows
-
-
-def extract_rooms(page_number: int, text: str) -> list[dict[str, Any]]:
-    seen: set[str] = set()
-    rooms: list[dict[str, Any]] = []
-    for line in (text or "").splitlines():
-        if not ROOM_HINT.search(line):
-            continue
-        name = _room_from(line) or ""
-        key = name.lower()
-        if len(name) < 3 or key in seen:
-            continue
-        seen.add(key)
-        level_m = re.search(r"(rez[-\s]de[-\s]chauss[ée]e|r\+?\d|\d+(?:er|e|ème)\s+[ée]tage|sous[-\s]sol|niveau\s+\S+)", line, re.IGNORECASE)
-        rooms.append(
-            {
-                "name": name,
-                "level": level_m.group(1) if level_m else None,
-                "marker": None,
-                "source_page": page_number,
-                "source_excerpt": shorten(line, 200) or "",
-            }
-        )
-    return rooms

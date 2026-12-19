@@ -90,6 +90,9 @@ export const ANOMALY_CATEGORY_LABELS: Record<string, string> = {
   prelevement_non_recense: "Prélèvement labo non recensé",
   correction_manuscrite: "Correction manuscrite sur le PDF",
   pages_scannees_non_lues: "Pages scannées non lues",
+  contradiction_bulletin: "Contradiction tableau / bulletin d'analyse",
+  bulletin_sans_ligne: "Bulletin d'analyse sans ligne dans le tableau",
+  reprise_dta: "Lignes du DTA reprises de repérages antérieurs",
 };
 
 export function display(value: string | null | undefined): string {

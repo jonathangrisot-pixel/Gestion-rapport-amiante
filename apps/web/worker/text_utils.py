@@ -156,9 +156,12 @@ ROOM_WORDS_BEFORE_REF = re.compile(
     re.IGNORECASE,
 )
 LEGAL_BEFORE_REF = re.compile(
-    r"(?:d[ée]cret|arr[êe]t[ée]|loi|circulaire|ordonnance|directive|norme|article|art\.)\s*(?:n[°ºo]\.?\s*)?$",
+    r"(?:d[ée]cret|arr[êe]t[ée]|loi|circulaire|ordonnance|directive|norme|articles?|art\.)\s*(?:n[°ºo]\.?\s*)?"
+    r"(?:[LRDA]\.?\s*)?$",
     re.IGNORECASE,
 )
+LEGAL_CODE_BEFORE_REF = re.compile(r"\b[LRDA]\.?\s*$")
+LEGAL_CONTEXT = re.compile(r"articles?|code\s+(?:de|du)", re.IGNORECASE)
 DATE_FRAGMENT = re.compile(r"^\d{1,2}[/.\-](?:\d{1,2}[/.\-]?)?(?:\d{2}|\d{4})?$|^\d{1,2}/\d{4}$")
 
 
@@ -177,6 +180,8 @@ def find_sample_refs(text: str) -> list[str]:
             continue
         if LEGAL_BEFORE_REF.search(before):
             continue  # « Décret n° 2012-639 », « arrêté du ... »
+        if LEGAL_CODE_BEFORE_REF.search(before) and LEGAL_CONTEXT.search(before[-80:]):
+            continue  # « Articles R 1334-19 et R 1334-29-6 »
         refs.append(ref)
     return refs
 
@@ -214,13 +219,6 @@ SKETCH_KEYWORDS = re.compile(
     r"croquis|plan\s+de\s+rep[ée]rage|plan\s+de\s+localisation|sch[ée]ma\s+de\s+rep[ée]rage|localisation\s+des\s+(?:pr[ée]l[èe]vements|sondages)|\bplan\b",
     re.IGNORECASE,
 )
-ROOM_HINT = re.compile(
-    r"\b(local|pi[èe]ce|bureau|salle|couloir|circulation|hall|escalier|sanitaires?|wc|cuisine|chaufferie|cave|sous[-\s]sol|"
-    r"combles?|toiture|terrasse|garage|atelier|vestiaire|logement|chambre|s[ée]jour|entr[ée]e|palier|d[ée]gagement|"
-    r"rez[-\s]de[-\s]chauss[ée]e|r\+?\d|niveau|[ée]tage)\b",
-    re.IGNORECASE,
-)
-
 
 def detect_status(text: str) -> str:
     """AMIANTE / NON_AMIANTE / A_VERIFIER à partir d'un extrait. En cas de signaux contradictoires : A_VERIFIER."""
@@ -248,3 +246,25 @@ def shorten(value: str | None, limit: int = 400) -> str | None:
         return None
     value = re.sub(r"\s+", " ", value).strip()
     return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def room_key(name: str | None) -> str:
+    """Clé de dédoublonnage d'une pièce : « Salle M06 » = « SALLE M6 » = « salle  m6 »."""
+    words = re.split(r"[^a-z0-9]+", norm(name))
+    return " ".join(re.sub(r"^([a-z]{1,2})0+(\d)", r"\1\2", w) for w in words if w)
+
+
+# Noms trop génériques pour être une pièce à eux seuls
+GENERIC_ROOM_KEYS = {"ecole", "salle", "salles", "batiment", "local", "locaux", "piece", "pieces", "site", "rdc",
+                     "rez de chaussee", "etage", "niveau", "exterieur", "interieur"}
+ROOM_NOISE = re.compile(r"amiante|erreur|mat[ée]riaux|contenant|\bvoir\b", re.IGNORECASE)
+
+
+def plausible_room(name: str | None) -> bool:
+    """Écarte les cellules qui ne sont pas un nom de pièce (phrase, annotation, mot générique seul)."""
+    key = room_key(name)
+    if not key or key in GENERIC_ROOM_KEYS:
+        return False
+    if len(key.split()) > 6 or ROOM_NOISE.search(name or ""):
+        return False
+    return True

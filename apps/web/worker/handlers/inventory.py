@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import date
 from typing import Any
 
 from ..context import WorkerContext
@@ -11,6 +12,8 @@ from ..text_utils import (
     detect_status,
     excerpt_supported,
     parse_date,
+    plausible_room,
+    room_key,
     shorten,
     text_contains,
 )
@@ -164,6 +167,7 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
     """Lit les tableaux de synthèse du lot dans le PDF. Retourne les pages où un tableau a été reconnu."""
     db = ctx.db
     table_pages: set[int] = set()
+    skipped_prior: list[str] = []
     try:
         pdf = open_pdf(db.cached_pdf(document))
     except Exception as exc:  # noqa: BLE001 - lecture ligne à ligne en repli
@@ -182,6 +186,10 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
             for m in rows_to_materials(page_tables.rows):
                 annotations, struck = m.pop("_annotations", []), m.pop("_struck", False)
                 m.pop("_section", None)
+                survey_raw = m.pop("_survey_date", None)
+                if _earlier_survey_in_dta(document, survey_raw):
+                    skipped_prior.append(survey_raw)
+                    continue
                 m["_verified_fields"] = ["lab_ref", "sample_ref"]
                 raw_materials.append(m)
                 if annotations or struck:
@@ -192,7 +200,31 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
                         "vérifier la valeur retenue", m.get("source_excerpt")))
     finally:
         pdf.close()
+    if skipped_prior:
+        dates = ", ".join(sorted(set(skipped_prior), key=lambda d: parse_date(d) or date.min))
+        anomalies.append(_anomaly(
+            document, task, first, "reprise_dta", "info",
+            f"{len(skipped_prior)} ligne(s) du DTA reprises de repérages antérieurs ({dates}) non importées : "
+            "elles proviennent des rapports d'origine, à importer eux-mêmes si besoin", None))
     return table_pages
+
+
+# Un DTA récapitule les repérages antérieurs : seules ses lignes du repérage du DTA lui-même sont reprises.
+# Marge pour une visite faite quelques semaines avant la date d'édition du DTA.
+DTA_OWN_SURVEY_MARGIN_DAYS = 90
+
+
+def _earlier_survey_in_dta(document: dict[str, Any], survey_raw: str | None) -> bool:
+    if document.get("report_type") != "DTA":
+        return False
+    survey = parse_date(survey_raw)
+    try:
+        report = date.fromisoformat(str(document.get("report_date"))[:10]) if document.get("report_date") else None
+    except ValueError:
+        report = None
+    if survey is None or report is None:
+        return False  # date illisible : la ligne est gardée (et contrôlée comme les autres)
+    return (report - survey).days > DTA_OWN_SURVEY_MARGIN_DAYS
 
 
 def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
@@ -254,7 +286,6 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     if method == "regles":
         table_pages = _read_tables(ctx, document, first, last, raw_materials, anomalies, task)
         for number, text in batch_pages:
-            raw_rooms.extend(heuristics.extract_rooms(number, text))
             if number in table_pages:
                 continue  # page lue cellule par cellule : pas de lecture ligne à ligne en double
             if heuristics.is_illustration_page(text, image_counts.get(number, 0)):
@@ -278,14 +309,26 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
             anomalies.append(_anomaly(document, task, m["source_page"], "champ_non_precise", "warning",
                                       "Ligne lue sur une page scannée (OCR) : vérifier chaque valeur sur le PDF",
                                       m.get("source_excerpt")))
+    # Pièces : uniquement celles des lignes recensées (colonne localisation des tableaux), une fois chacune.
+    # Les noms trouvés au fil du texte (bulletins, listes de locaux visités, légendes) donnaient des doublons.
+    raw_rooms = list(raw_rooms) + [
+        {"source_page": m.get("source_page"), "name": m.get("room"), "level": m.get("location"),
+         "source_excerpt": m.get("source_excerpt"), "_from_material": True}
+        for m in materials if m.get("room")
+    ]
+    seen_rooms: set[str] = set()
     rooms = []
     for r in raw_rooms:
         page = r.get("source_page")
         name = (r.get("name") or "").strip()
         if not isinstance(page, int) or page < first or page > last or not name:
             continue
-        if not text_contains(texts.get(page, ""), name):
-            continue  # pièce non retrouvée dans le texte : jamais créée
+        if not r.get("_from_material") and not text_contains(texts.get(page, ""), name):
+            continue  # pièce non retrouvée dans le texte : jamais créée (celles des lignes sont déjà contrôlées)
+        key = room_key(name)
+        if not plausible_room(name) or key in seen_rooms:
+            continue
+        seen_rooms.add(key)
         rooms.append({
             "building_id": document["building_id"],
             "document_id": document["id"],
