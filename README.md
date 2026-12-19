@@ -117,6 +117,17 @@ traitement passe « Lots en échec » avec les boutons **Relancer les pages en �
 | `OCR_ENABLED`, `OCR_LANGUAGE`, `OCR_MIN_NATIVE_CHARS` | worker | OCR Tesseract des pages scannées |
 | `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `CLAUDE_EFFORT` | worker (optionnel) | lecture vision + recensement assisté (`claude-opus-5-5` par défaut) |
 
+## Confidentialité des PDF
+
+Les rapports peuvent contenir des informations sensibles. L'application est privée par construction :
+
+- **Accès** : connexion obligatoire, inscriptions publiques désactivées dans Supabase, et liste blanche `ALLOWED_EMAILS` vérifiée à chaque requête (`proxy.ts`).
+- **Fichiers** : les buckets `pdfs`, `croquis` et `exports` sont privés. Les fichiers ne sont servis que par des liens signés de courte durée (10 min pour les PDF et exports), générés pour un utilisateur connecté.
+- **Données** : RLS sur toutes les tables ; chaque utilisateur ne voit que ses bâtiments.
+- **Clés** : la clé secrète (`service_role` / `sb_secret_…`) n'est jamais exposée au navigateur ; elle ne vit que dans les variables serveur Vercel et le `.env` du worker.
+- **Analyse par Claude (optionnelle)** : si `ANTHROPIC_API_KEY` est renseignée dans le worker, le texte et les images des pages sont envoyés à l'API Anthropic pour l'extraction. Sans cette clé, le traitement reste entièrement local (PyMuPDF, OCR Tesseract, heuristiques).
+- **Dépôt GitHub** : il ne contient que le code (aucune donnée, aucune clé). Il est recommandé de le passer en privé (*GitHub › Settings › General › Change visibility*).
+
 ## 3. Vercel
 
 1. Poussez ce dépôt sur GitHub, puis *Vercel › Add New › Project* › importez le dépôt.
