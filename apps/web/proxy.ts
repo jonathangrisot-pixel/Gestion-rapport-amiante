@@ -6,5 +6,6 @@ export async function proxy(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
+  // /api/pipeline_tick est la fonction Python Vercel : elle vérifie elle-même le jeton de session.
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|api/pipeline_tick|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)"],
 };
