@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from .text_utils import norm, norm_ref
 
@@ -20,7 +21,7 @@ _LOC = re.compile(r"Localisation\s*:?\s*([^\n]+)", re.IGNORECASE)
 _NAT = re.compile(r"Nature\s+de\s+l['’]?\s*[ée]chantillon\s*:?\s*\|?\s*([^\n]+)", re.IGNORECASE)
 _RESULT = re.compile(
     r"Pr[ée]sence\s*/\s*Absence\s+d['’]?\s*AMIANTE\s*:?\s*\|?\s*"
-    r"(POSITIF|N[ÉE]GATIF|Pr[ée]sence|Absence|Non\s+d[ée]tect[ée]e?)",
+    r"(Non\s+d[ée]tect[ée]e?|[A-Za-zÀ-ÿ]{4,12})",
     re.IGNORECASE,
 )
 _VARIETY = re.compile(r"Vari[ée]t[ée]\s+d['’]?\s*amiante\s*:?\s*\|?\s*([A-Za-zéèÉ ,/+\-]+)", re.IGNORECASE)
@@ -62,12 +63,45 @@ def _clean(value: str | None) -> str:
     return re.sub(r"\s{2,}", " ", (value or "").strip(" |:\t")).strip()
 
 
-def parse_bulletin(page: int, text: str) -> Bulletin | None:
-    """Bulletin d'analyse lisible sur la page, sinon None (résultat absent = pas de bulletin)."""
-    results = [m.group(1) for m in _RESULT.finditer(text or "")]
-    if not results:
+def _similar(a: str, b: str) -> float:
+    return SequenceMatcher(None, a, b).ratio()
+
+
+def result_value(word: str) -> str | None:
+    """POSITIF / NEGATIF lu sur le bulletin, en tolérant les erreurs de lecture des pages scannées
+    (« PosiiIF », « NEGATiF »). None si le mot ne ressemble nettement à aucun des deux."""
+    w = re.sub(r"[^A-Z]", "", norm(word).upper())
+    if w.startswith("NONDETECT"):
+        return "NEGATIF"
+    if w in ("PRESENCE", "ABSENCE"):
+        return "POSITIF" if w == "PRESENCE" else "NEGATIF"
+    pos, neg = _similar(w, "POSITIF"), _similar(w, "NEGATIF")
+    if max(pos, neg) >= 0.7 and abs(pos - neg) >= 0.2:
+        return "POSITIF" if pos > neg else "NEGATIF"
+    return None
+
+
+def variety_of(word: str) -> str | None:
+    """Variété d'amiante, en tolérant l'OCR (« Chrysotie », « Chrysotle » = Chrysotile)."""
+    w = norm(word)
+    if len(w) < 6:
         return None
-    positive = [r for r in results if re.match(r"positif|pr[ée]sence", r, re.IGNORECASE)]
+    best = max(_KNOWN_VARIETIES, key=lambda v: _similar(w, norm(v)))
+    if _similar(w, norm(best)) < 0.8:
+        return None
+    return "Trémolite" if best in ("tremolite", "trémolite") else best.capitalize()
+
+
+def parse_bulletin(page: int, text: str) -> Bulletin | None:
+    """Bulletin d'analyse lisible sur la page, sinon None (résultat absent ou illisible = pas de bulletin)."""
+    raw = [m.group(1) for m in _RESULT.finditer(text or "")]
+    if not raw:
+        return None
+    results = [result_value(r) for r in raw]
+    if any(r is None for r in results):
+        # Un résultat illisible ne permet pas de conclure : la ligne du tableau reste seule juge
+        return None
+    positive = [r for r in results if r == "POSITIF"]
     status = "AMIANTE" if positive else "NON_AMIANTE"
 
     ref = _REF.search(text)
@@ -80,10 +114,10 @@ def parse_bulletin(page: int, text: str) -> Bulletin | None:
     varieties: list[str] = []
     if status == "AMIANTE":
         for m in _VARIETY.finditer(text):
-            for word in re.split(r"[\s,/+]+", m.group(1).lower()):
-                word = "trémolite" if word == "tremolite" else word
-                if word in _KNOWN_VARIETIES and word.capitalize() not in varieties:
-                    varieties.append(word.capitalize())
+            for word in re.split(r"[\s,/+]+", m.group(1)):
+                variety = variety_of(word)
+                if variety and variety not in varieties:
+                    varieties.append(variety)
     return Bulletin(
         page=page,
         sample_id=sample_id,

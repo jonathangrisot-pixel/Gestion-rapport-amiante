@@ -586,13 +586,14 @@ def _sketch_room_labels(text: str) -> list[str]:
 
 def _extract_sketches(audit: Audit, ctx: WorkerContext, document: dict[str, Any], pages: list[dict[str, Any]]) -> int:
     candidates = [p for p in pages if p["is_sketch_candidate"]]
+    existing = ctx.db.select("sketches", "id, document_id, page_number, storage_path, image_hash",
+                             building_id=document["building_id"])
+    previous = [s for s in existing if s["document_id"] == document["id"]]
     if not candidates:
+        _drop_stale_sketches(ctx, previous, set())
         return 0
     # Croquis déjà connus dans les autres rapports du bâtiment (un même plan est souvent repris)
-    known = [
-        s for s in ctx.db.select("sketches", "document_id, page_number, image_hash", building_id=document["building_id"])
-        if s.get("image_hash") and s["document_id"] != document["id"]
-    ]
+    known = [s for s in existing if s.get("image_hash") and s["document_id"] != document["id"]]
     pdf = open_pdf(ctx.db.cached_pdf(document))
     rows: list[dict[str, Any]] = []
     uploaded: list[str] = []
@@ -636,8 +637,20 @@ def _extract_sketches(audit: Audit, ctx: WorkerContext, document: dict[str, Any]
         # Bâtiment supprimé pendant le traitement : ne pas laisser d'objets orphelins
         ctx.db.remove("croquis", uploaded)
         raise
+    # Une analyse relancée remplace les croquis de l'analyse précédente (pages qui ne sont plus des croquis, doublons)
+    _drop_stale_sketches(ctx, previous, {r["storage_path"] for r in rows})
     _rooms_from_sketches(audit, ctx, document, sketch_rooms)
     return len(rows)
+
+
+def _drop_stale_sketches(ctx: WorkerContext, previous: list[dict[str, Any]], kept_paths: set[str]) -> None:
+    stale = [s for s in previous if s["storage_path"] not in kept_paths]
+    if not stale:
+        return
+    ids = [s["id"] for s in stale]
+    for i in range(0, len(ids), 100):
+        ctx.db.table("sketches").delete().in_("id", ids[i:i + 100]).execute()
+    ctx.db.remove("croquis", [s["storage_path"] for s in stale])
 
 
 SKETCH_ROOMS_MIN = 3  # en dessous, le croquis n'est pas lisible : les pièces des tableaux sont gardées
