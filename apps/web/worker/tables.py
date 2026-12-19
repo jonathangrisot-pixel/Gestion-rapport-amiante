@@ -1,0 +1,444 @@
+"""Lecture structurée des tableaux de synthèse (cellule par cellule) avec PyMuPDF.
+
+Les rapports amiante présentent souvent leurs résultats dans des tableaux à bordures :
+  LOCALISATION | MATERIAUX ET PRODUITS | CRITERES AYANT PERMIS DE CONCLURE (| N° prélèvement | résultat ...)
+avec un titre de section qui porte le statut (« a) Matériaux contenant de l'amiante »,
+« b) Matériaux ne contenant pas d'amiante »). Le texte brut d'une page mélange les colonnes ;
+ici on lit chaque cellule à sa position, on rattache la ligne au titre de section qui la précède
+(y compris sur les pages précédentes quand le tableau continue) et on repère les annotations
+manuscrites ou corrections (texte coloré, mots barrés) pour signaler la ligne « À vérifier ».
+
+Aucune valeur n'est déduite : une cellule vide reste vide (« À vérifier / Non précisé » en aval).
+"""
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import pymupdf
+
+from .text_utils import JUDGEMENT, TECH_DOC, norm, shorten, strip_accents
+
+log = logging.getLogger(__name__)
+
+# ------------------------------------------------------------------ sections
+SECTION_POSITIVE = re.compile(
+    r"(?:mat[ée]riaux|produits)[^\n]{0,40}?(?<!ne )(?<!n['’])contenant\s+de\s+l['’]\s*amiante"
+    r"|(?:mat[ée]riaux|produits)[^\n]{0,30}amiant[ée]s"
+    r"|pr[ée]sence\s+d['’]\s*amiante\s*:",
+    re.IGNORECASE,
+)
+SECTION_NEGATIVE = re.compile(
+    r"(?:mat[ée]riaux|produits)[^\n]{0,40}?ne\s+contenant\s+pas\s+d['’]\s*amiante"
+    r"|(?:mat[ée]riaux|produits)[^\n]{0,30}non\s+amiant[ée]s"
+    r"|absence\s+d['’]\s*amiante\s*:",
+    re.IGNORECASE,
+)
+SECTION_TO_CHECK = re.compile(
+    r"(?:mat[ée]riaux|produits)[^\n]{0,40}?(?:susceptibles\s+de\s+contenir|non\s+(?:accessibles|investigu[ée]s|sond[ée]s))"
+    r"|(?:mat[ée]riaux|produits)[^\n]{0,40}?(?:en\s+attente|[àa]\s+sonder)",
+    re.IGNORECASE,
+)
+
+SECTION_IGNORE = re.compile(
+    r"[ée]valuations?\s+p[ée]riodiques?|travaux\s+de\s+(?:retrait|confinement)|mesures\s+d['’]\s*empoussi[èe]rement"
+    r"|historique\s+des\s+dates|liste\s+des\s+(?:diff[ée]rents\s+)?rep[ée]rages|rapports?\s+de\s+rep[ée]rages?\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# ------------------------------------------------------------------ colonnes
+COL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("survey_type", re.compile(r"type\s+de\s+rep[ée]rage", re.IGNORECASE)),
+    ("location", re.compile(r"localisation|b[aâ]timent|local|zone|lieu|emplacement|pi[èe]ce", re.IGNORECASE)),
+    ("material", re.compile(r"mat[ée]riau|produit|composant|d[ée]signation|ouvrage|description", re.IGNORECASE)),
+    ("criteria", re.compile(r"crit[èe]re|permis\s+de\s+conclure|mode\s+de\s+conclusion|justification|m[ée]thode", re.IGNORECASE)),
+    ("sample_ref", re.compile(r"pr[ée]l[èe]vement|[ée]chantillon|sondage|r[ée]f[ée]rence", re.IGNORECASE)),
+    ("lab_ref", re.compile(r"n[°o]\s*(?:d['’]\s*)?analyses?|analyse\s+n[°o]|labo|visuel\s*\*?\s*n[°o]|marquage", re.IGNORECASE)),
+    ("result", re.compile(r"r[ée]sultat|conclusion|amiante|pr[ée]sence|statut", re.IGNORECASE)),
+    ("survey_date", re.compile(r"date", re.IGNORECASE)),
+    ("condition", re.compile(r"[ée]tat\s+de\s+conservation|score|grille", re.IGNORECASE)),
+]
+LEVEL = re.compile(
+    r"^\s*(rez[-\s]de[-\s]chauss[ée]e|sous[-\s]sol|r\s?\+\s?\d+|r\s?-\s?\d+|\d+(?:er|e|[èe]me)\s+[ée]tage|[ée]tage\s+\d+|niveau\s+-?\d+|combles?|toitures?|fa[çc]ades?)\b",
+    re.IGNORECASE,
+)
+LAB_NUMBER = re.compile(r"^\d{1,4}[A-Za-z]?$")
+POSITIVE_CELL = re.compile(r"pr[ée]sence|amiant[ée]|positif|\boui\b|contient\s+de\s+l", re.IGNORECASE)
+NEGATIVE_CELL = re.compile(r"absence|non\s+amiant|n[ée]gatif|\bnon\b|ne\s+contient\s+pas|non\s+d[ée]tect", re.IGNORECASE)
+
+
+@dataclass
+class TableRow:
+    page_number: int
+    cells: dict[str, str]
+    raw_cells: list[str]
+    lab_numbers: list[str] = field(default_factory=list)
+    annotations: list[str] = field(default_factory=list)
+    struck: bool = False
+    section_status: str | None = None
+    section_title: str | None = None
+    excerpt: str = ""
+
+
+@dataclass
+class PageTables:
+    page_number: int
+    rows: list[TableRow] = field(default_factory=list)
+    headers_found: int = 0
+    last_section: tuple[str, str] | None = None  # (statut, titre) en vigueur en bas de page
+
+
+def _clean(value: str | None) -> str:
+    return re.sub(r"\s+", " ", (value or "").replace("\u00ad", "")).strip()
+
+
+def section_in_text(text: str) -> tuple[str, str] | None:
+    """Dernier titre de section (statut, titre) rencontré dans un texte."""
+    best: tuple[int, str, str] | None = None
+    for status, pattern in (("NON_AMIANTE", SECTION_NEGATIVE), ("AMIANTE", SECTION_POSITIVE), ("A_VERIFIER", SECTION_TO_CHECK),
+                            ("IGNORER", SECTION_IGNORE)):
+        for m in pattern.finditer(text or ""):
+            # « ne contenant pas » contient « contenant » : la négation gagne à position égale
+            if best is None or m.start() > best[0] or (m.start() == best[0] and status == "NON_AMIANTE"):
+                line_start = text.rfind("\n", 0, m.start()) + 1
+                line_end = text.find("\n", m.end())
+                title = _clean(text[line_start: line_end if line_end != -1 else len(text)])
+                best = (m.start(), status, title)
+    return (best[1], best[2]) if best else None
+
+
+def _map_columns(header: list[str]) -> dict[int, str]:
+    mapping: dict[int, str] = {}
+    used: set[str] = set()
+    for idx, cell in enumerate(header):
+        text = _clean(cell)
+        if not text:
+            continue
+        for name, pattern in COL_PATTERNS:
+            if name in used:
+                continue
+            if pattern.search(text):
+                # « CRITERES AYANT PERMIS DE CONCLURE » ne doit pas être pris pour « résultat/conclusion »
+                if name == "result" and re.search(r"crit[èe]re|permis", text, re.IGNORECASE):
+                    continue
+                mapping[idx] = name
+                used.add(name)
+                break
+    return mapping
+
+
+def _is_annotation_color(color: int) -> bool:
+    r, g, b = (color >> 16) & 255, (color >> 8) & 255, color & 255
+    return max(r, g, b) - min(r, g, b) > 80  # rouge, bleu, vert... (le noir et les gris sont exclus)
+
+
+def _spans(page: pymupdf.Page) -> list[dict[str, Any]]:
+    spans: list[dict[str, Any]] = []
+    for block in page.get_text("dict").get("blocks", []):
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                if span.get("text", "").strip():
+                    spans.append(span)
+    return spans
+
+
+def _strike_lines(page: pymupdf.Page) -> list[pymupdf.Rect]:
+    """Traits colorés fins (ratures manuscrites ou numériques)."""
+    rects: list[pymupdf.Rect] = []
+    try:
+        drawings = page.get_drawings()
+    except Exception:  # noqa: BLE001
+        return rects
+    for d in drawings:
+        color = d.get("color")
+        if not color:
+            continue
+        rgb = [int(c * 255) for c in color[:3]]
+        if max(rgb) - min(rgb) <= 80:
+            continue
+        rect = pymupdf.Rect(d["rect"])
+        if rect.height <= 12 and rect.width >= 6:
+            rects.append(rect)
+    return rects
+
+
+def _cell_text(spans: list[dict[str, Any]], rect: tuple[float, float, float, float] | None) -> str:
+    """Texte imprimé d'une cellule (les annotations colorées sont exclues et rapportées à part)."""
+    if rect is None:
+        return ""
+    cell = pymupdf.Rect(rect)
+    picked = []
+    for s in spans:
+        if _is_annotation_color(int(s.get("color", 0))):
+            continue
+        b = pymupdf.Rect(s["bbox"])
+        cx, cy = (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2
+        if cell.x0 - 1 <= cx <= cell.x1 + 1 and cell.y0 - 1 <= cy <= cell.y1 + 1:
+            picked.append((round(b.y0 / 3), b.x0, s["text"]))
+    picked.sort()
+    return _clean(" ".join(t for _, _, t in picked))
+
+
+def _centre_in(rect: pymupdf.Rect, top: float, bottom: float) -> bool:
+    cy = (rect.y0 + rect.y1) / 2
+    return top - 1 <= cy <= bottom + 1
+
+
+@dataclass
+class TableTemplate:
+    """Colonnes d'un tableau reconnu, réutilisées quand il continue sur la page suivante sans en-tête."""
+    columns: list[tuple[float, float, str | None]]  # (x0, x1, nom ou None)
+    lab_columns: list[int]
+
+    def match(self, table: Any) -> dict[int, str] | None:
+        cells = next((r.cells for r in table.rows if r.cells and all(c is not None for c in r.cells)), None)
+        if not cells or len(cells) != len(self.columns):
+            return None
+        for (x0, x1, _), c in zip(self.columns, cells):
+            if abs(c[0] - x0) > 6 or abs(c[2] - x1) > 6:
+                return None
+        return {i: name for i, (_, _, name) in enumerate(self.columns) if name}
+
+
+@dataclass
+class TableState:
+    section: tuple[str, str] | None = None
+    template: TableTemplate | None = None
+
+
+def _template_from(table: Any, header_idx: int, mapping: dict[int, str]) -> TableTemplate | None:
+    cells = table.rows[header_idx].cells
+    if not cells or any(c is None for c in cells):
+        # en-tête fusionné : on prend la première ligne complète
+        cells = next((r.cells for r in table.rows[header_idx + 1:] if r.cells and all(c is not None for c in r.cells)), None)
+    if not cells:
+        return None
+    header = table.extract()[header_idx]
+    lab_cols = [i for i, h in enumerate(header) if i not in mapping and (not _clean(h) or re.fullmatch(r"[\d\s]+", _clean(h)))]
+    return TableTemplate(columns=[(c[0], c[2], mapping.get(i)) for i, c in enumerate(cells)], lab_columns=lab_cols)
+
+
+def extract_page_tables(page: pymupdf.Page, state: TableState) -> PageTables:
+    """Lit les tableaux d'une page. `state` (section, colonnes) est mis à jour pour la page suivante."""
+    number = page.number + 1
+    result = PageTables(page_number=number, last_section=state.section)
+    try:
+        found = page.find_tables(strategy="lines_strict")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Détection de tableaux impossible page %s : %s", number, exc)
+        return result
+    if not found.tables:
+        page_text = page.get_text("text", sort=True) or ""
+        sec = section_in_text(page_text)
+        if sec:
+            state.section, state.template = sec, None
+        result.last_section = state.section
+        return result
+
+    spans = _spans(page)
+    strikes = _strike_lines(page)
+    words = page.get_text("words")
+
+    for t_index, table in enumerate(sorted(found.tables, key=lambda t: t.bbox[1])):
+        bbox = pymupdf.Rect(table.bbox)
+        # Titre de section entre le haut de la page (ou le tableau précédent) et ce tableau
+        above = page.get_text("text", clip=pymupdf.Rect(0, 0, page.rect.width, bbox.y0), sort=True) or ""
+        sec = section_in_text(above)
+        if sec and sec != state.section:
+            state.section, state.template = sec, None
+        elif sec is None and t_index == 0 and re.search(r"\S", _strip_header(above)):
+            pass  # texte libre au-dessus sans titre reconnu : la section en cours reste valable
+        rows = table.extract()
+        if not rows:
+            continue
+        header_idx = None
+        mapping: dict[int, str] = {}
+        for i, row in enumerate(rows[:3]):
+            candidate = _map_columns(row)
+            if "material" in candidate.values() and len(candidate) >= 2:
+                header_idx, mapping = i, candidate
+                break
+        lab_cols: list[int] = []
+        if header_idx is not None:
+            state.template = _template_from(table, header_idx, mapping)
+            lab_cols = state.template.lab_columns if state.template else []
+            first_data = header_idx + 1
+        elif state.template is not None and (reused := state.template.match(table)):
+            mapping, lab_cols, first_data = reused, state.template.lab_columns, 0
+        else:
+            continue
+        if state.section and state.section[0] == "IGNORER":
+            continue  # évaluations périodiques, travaux de retrait... : pas de nouveau matériau
+        result.headers_found += 1
+        columns = state.template.columns if state.template else []
+        mapped_right = max((x1 for _, x1, name in columns if name), default=bbox.x1)
+
+        for i in range(first_data, len(rows)):
+            row_cells = table.rows[i].cells
+            row_bbox = pymupdf.Rect(table.rows[i].bbox)
+            top, bottom = row_bbox.y0, row_bbox.y1
+            notes_spans = [sp for sp in spans if _is_annotation_color(int(sp.get("color", 0)))
+                           and _centre_in(pymupdf.Rect(sp["bbox"]), top, bottom)]
+            if notes_spans:
+                raw = [_cell_text(spans, c) for c in row_cells]
+            else:
+                raw = [_clean(c) for c in rows[i]]
+            if len(raw) < len(rows[i]):
+                raw += [""] * (len(rows[i]) - len(raw))
+            filled = {v for v in raw if v}
+            if not filled or (len(filled) == 1 and len(raw) >= 3):
+                continue  # ligne vide, note de bas de tableau ou cellule fusionnée isolée
+            cells = {name: raw[idx] for idx, name in mapping.items() if idx < len(raw) and raw[idx]}
+            if not cells.get("material"):
+                continue
+            tr = TableRow(page_number=number, cells=cells, raw_cells=raw,
+                          section_status=state.section[0] if state.section else None,
+                          section_title=state.section[1] if state.section else None)
+            # N° d'analyse : colonne sans titre (ou numérotée) dans le tableau, ou note à droite du tableau
+            for w in words:
+                wr = pymupdf.Rect(w[:4])
+                if not _centre_in(wr, top, bottom) or not LAB_NUMBER.match(w[4]):
+                    continue
+                cx = (wr.x0 + wr.x1) / 2
+                covering = [ci for ci, (x0, x1, _) in enumerate(columns) if x0 - 1 <= cx <= x1 + 1]
+                in_lab_col = bool(covering) and covering[0] in lab_cols and cx >= mapped_right - 1
+                if in_lab_col or wr.x0 >= bbox.x1 - 1:
+                    tr.lab_numbers.append(w[4])
+            notes = [sp["text"].strip() for sp in notes_spans]
+            tr.annotations = [n for n in notes if n and not LAB_NUMBER.match(n)]
+            for n in notes:
+                if LAB_NUMBER.match(n) and n not in tr.lab_numbers:
+                    tr.lab_numbers.append(n)
+            tr.struck = any(_centre_in(r, top, bottom) and r.x0 >= bbox.x0 - 5 and r.x1 <= bbox.x1 + 5 for r in strikes)
+            parts = [v for v in raw if v]
+            if tr.lab_numbers:
+                parts.append("N° analyse " + " ".join(tr.lab_numbers))
+            if tr.annotations:
+                parts.append("Annotation : " + " ".join(tr.annotations))
+            tr.excerpt = shorten(" | ".join(parts), 400) or ""
+            result.rows.append(tr)
+
+    tail = page.get_text("text", clip=pymupdf.Rect(0, max(t.bbox[3] for t in found.tables), page.rect.width, page.rect.height), sort=True) or ""
+    sec = section_in_text(tail)
+    if sec and sec != state.section:
+        state.section, state.template = sec, None
+    result.last_section = state.section
+    return result
+
+
+def _strip_header(text: str) -> str:
+    lines = [l for l in (text or "").splitlines()
+             if l.strip() and not re.match(r"\s*(contrat|rap\.|rapport|date|page|aff\.)\s*(n[°o]\s*)?:", l, re.IGNORECASE)]
+    return "\n".join(lines)
+
+
+def _split_location(location: str) -> tuple[str | None, str | None]:
+    m = LEVEL.match(location or "")
+    if not m:
+        return None, (location or None)
+    level = _clean(m.group(1))
+    rest = _clean(location[m.end():]) or None
+    return level, rest
+
+
+def _mode_from_criteria(text: str) -> str:
+    if not text:
+        return "A_VERIFIER"
+    if JUDGEMENT.search(text) or re.search(r"connaissance\s+de\s+l['’]\s*op[ée]rateur|jugement|visuel", text, re.IGNORECASE):
+        return "JUGEMENT_PERSONNEL"
+    if TECH_DOC.search(text) or re.search(r"document|marquage|fiche", text, re.IGNORECASE):
+        return "DOCUMENT_TECHNIQUE"
+    if re.search(r"analyse|pr[ée]l[èe]vement|labo|r[ée]sultat", text, re.IGNORECASE):
+        return "ANALYSE"
+    return "A_VERIFIER"
+
+
+def _status_from_cell(text: str) -> str | None:
+    if not text:
+        return None
+    pos, neg = bool(POSITIVE_CELL.search(text)), bool(NEGATIVE_CELL.search(text))
+    if pos and not neg:
+        return "AMIANTE"
+    if neg and not pos:
+        return "NON_AMIANTE"
+    return None
+
+
+def rows_to_materials(rows: list[TableRow]) -> list[dict[str, Any]]:
+    """Convertit les lignes lues en matériaux candidats (validés ensuite contre le texte de la page)."""
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        location = r.cells.get("location", "")
+        level, room = _split_location(location)
+        criteria = r.cells.get("criteria", "")
+        cell_status = _status_from_cell(r.cells.get("result", ""))
+        status = cell_status or r.section_status or "A_VERIFIER"
+        uncertain: set[str] = {"material_type"}
+        if cell_status and r.section_status and cell_status != r.section_status and r.section_status != "A_VERIFIER":
+            status = "A_VERIFIER"
+            uncertain.add("status")
+        mode = _mode_from_criteria(criteria)
+        if mode == "A_VERIFIER":
+            uncertain.add("conclusion_mode")
+        sample_ref = r.cells.get("sample_ref") or None
+        lab_ref = r.cells.get("lab_ref") or (", ".join(r.lab_numbers) if r.lab_numbers else None)
+        if mode == "ANALYSE" and not (sample_ref or lab_ref):
+            uncertain.update({"sample_ref", "lab_ref"})
+        if not sample_ref:
+            uncertain.add("sample_ref")
+        if not room:
+            uncertain.add("room")
+        if not r.cells.get("material"):
+            uncertain.add("material")
+        if r.annotations or r.struck:
+            uncertain.add("status")
+            status = "A_VERIFIER" if _annotation_contradicts(r) else status
+        out.append({
+            "material": r.cells.get("material") or None,
+            "material_type": None,
+            "location": level,
+            "room": room,
+            "sample_ref": sample_ref,
+            "lab_ref": lab_ref,
+            "status": status,
+            "conclusion_mode": mode,
+            "justification": _justification(r) or None,
+            "justification_ref": None,
+            "dossier_number": None,
+            "source_page": r.page_number,
+            "source_excerpt": r.excerpt,
+            "uncertain_fields": sorted(uncertain),
+            "_section": r.section_title,
+            "_annotations": r.annotations,
+            "_struck": r.struck,
+        })
+    return out
+
+
+def _justification(r: TableRow) -> str:
+    parts = []
+    if r.cells.get("criteria"):
+        parts.append(r.cells["criteria"])
+    if r.cells.get("survey_date") or r.cells.get("survey_type"):
+        parts.append("Repérage " + " ".join(v for v in (r.cells.get("survey_type"), r.cells.get("survey_date")) if v))
+    if r.cells.get("condition"):
+        parts.append(f"État de conservation : {r.cells['condition']}")
+    return shorten(" — ".join(parts), 300) or ""
+
+
+def _annotation_contradicts(r: TableRow) -> bool:
+    text = " ".join(r.annotations)
+    if not text or not r.section_status:
+        return bool(r.struck and not r.annotations)
+    folded = strip_accents(text).lower()
+    if r.section_status == "AMIANTE" and re.search(r"ne\s+contient\s+pas|absence|non\s+amiant|negatif", folded):
+        return True
+    if r.section_status == "NON_AMIANTE" and re.search(r"contient\s+de\s+l|presence|amiante\s+detect|positif", folded):
+        return True
+    return False
+
+
+def same_text(a: str, b: str) -> bool:
+    return norm(a) == norm(b)

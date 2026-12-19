@@ -124,6 +124,7 @@ DOSSIER_PATTERN_2 = re.compile(
     r"(?:dossier|rapport|mission)\s*(?:n[°ºo]\.?|num[ée]ro)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})",
     re.IGNORECASE,
 )
+HEADER_DATE_PATTERN = re.compile(r"(?:^|\n)\s*Date\s*:\s*(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})", re.IGNORECASE)
 REPORT_DATE_PATTERN = re.compile(
     r"(?:date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"
     r"\s*[:\-]?\s*(?:le\s+)?"
@@ -136,6 +137,39 @@ REPORT_DATE_PATTERN = re.compile(
 SAMPLE_REF = re.compile(
     r"\b((?:P|PR|PRL|PREL|E|ECH|M|S)\s?[-_.]?\s?\d{1,4}(?:[-_.]\d{1,3})?|\d{2,6}[-_/]\d{1,6}[-_/]?[A-Z]{0,3}\d{0,3})\b"
 )
+ROOM_WORDS_BEFORE_REF = re.compile(
+    r"(?:salle|local|bureau|sanitaires?|wc|reserve|r[ée]serve|rased|atsem|repos|polyvalente|informatique|chambre|"
+    r"logement|appartement|lot|porte|classe|dortoir|vestiaire|atelier|cellule|box|niveau|bloc|b[aâ]timent|bat\.?|escalier|"
+    r"cage|zone|pi[èe]ce|cuisine|office|biblioth[èe]que|restaurant|hall|circulation|couloir|d[ée]gagement)"
+    r"(?:\s+[A-ZÀ-Ý][A-ZÀ-Ý'’\-]*){0,3}\s*[-:]?\s*$",
+    re.IGNORECASE,
+)
+LEGAL_BEFORE_REF = re.compile(
+    r"(?:d[ée]cret|arr[êe]t[ée]|loi|circulaire|ordonnance|directive|norme|article|art\.)\s*(?:n[°ºo]\.?\s*)?$",
+    re.IGNORECASE,
+)
+DATE_FRAGMENT = re.compile(r"^\d{1,2}[/.\-](?:\d{1,2}[/.\-]?)?(?:\d{2}|\d{4})?$|^\d{1,2}/\d{4}$")
+
+
+def find_sample_refs(text: str) -> list[str]:
+    """Références de prélèvement plausibles, sans les codes de pièce (« SALLE E12 ») ni les dates (« 03/2015 »)."""
+    refs: list[str] = []
+    for m in SAMPLE_REF.finditer(text or ""):
+        ref = m.group(1).strip()
+        if DATE_FRAGMENT.match(ref):
+            continue
+        after = text[m.end(): m.end() + 3]
+        if re.match(r"[/.\-]\d", after):
+            continue  # morceau de date ou de numéro plus long
+        before = text[max(0, m.start() - 30): m.start()]
+        if ROOM_WORDS_BEFORE_REF.search(before):
+            continue
+        if LEGAL_BEFORE_REF.search(before):
+            continue  # « Décret n° 2012-639 », « arrêté du ... »
+        refs.append(ref)
+    return refs
+
+
 POSITIVE = re.compile(
     r"pr[ée]sence\s+d['’]\s*amiante|amiante\s+d[ée]tect[ée]|contient\s+de\s+l['’]\s*amiante|\bpositif\b|(?<!non )(?<!non-)\bamiant[ée]e?s?\b(?<!amiante)(?<!amiantes)"
     r"|chrysotile|amosite|crocidolite|actinolite|anthophyllite|tr[ée]molite",
@@ -157,9 +191,14 @@ ANALYSIS = re.compile(r"\banalyse|\blabo|\bMOLP\b|\bMETA?\b|rapport\s+d['’]\s*
 
 LAB_KEYWORDS = re.compile(
     r"rapport\s+d['’]\s*essai|laboratoire|COFRAC|MOLP|\bMETA?\b|microscop|fibres?\s+d['’]\s*amiante|"
-    r"r[ée]sultats?\s+d['’]\s*analyse|[ée]chantillon|NF\s*X\s*43[-\s]?050|HSG\s*248",
+    r"bulletin\s+d['’]\s*analyse|NF\s*X\s*43[-\s]?050|HSG\s*248|\bMET\b|\bMOCP\b",
     re.IGNORECASE,
 )
+
+
+def lab_score(text: str) -> int:
+    """Nombre de mots-clés de laboratoire DIFFÉRENTS (une répétition ne compte qu'une fois)."""
+    return len({norm(m.group(0)) for m in LAB_KEYWORDS.finditer(text or "")})
 SKETCH_KEYWORDS = re.compile(
     r"croquis|plan\s+de\s+rep[ée]rage|plan\s+de\s+localisation|sch[ée]ma\s+de\s+rep[ée]rage|localisation\s+des\s+(?:pr[ée]l[èe]vements|sondages)|\bplan\b",
     re.IGNORECASE,

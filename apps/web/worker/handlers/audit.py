@@ -20,7 +20,7 @@ from typing import Any
 from ..context import WorkerContext
 from ..pdf_utils import open_pdf, render_png
 from ..text_utils import (
-    SAMPLE_REF,
+    find_sample_refs,
     SKETCH_KEYWORDS,
     detect_status,
     norm,
@@ -74,6 +74,29 @@ def _fill_from_document(ctx: WorkerContext, document: dict[str, Any]) -> None:
          .eq("document_id", document["id"]).eq("report_type", "A_VERIFIER").execute())
 
 
+RESULT_LINE = re.compile(
+    r"amiante|chrysotile|amosite|crocidolite|actinolite|anthophyllite|tr[ée]molite|d[ée]tect|positif|n[ée]gatif|fibres?",
+    re.IGNORECASE,
+)
+
+
+def _ranges(numbers: list[int]) -> str:
+    """[21, 22, 23, 30] -> « pages 21–23, 30 »."""
+    parts: list[str] = []
+    start = prev = None
+    for n in sorted(numbers):
+        if start is None:
+            start = prev = n
+        elif n == prev + 1:
+            prev = n
+        else:
+            parts.append(f"{start}–{prev}" if start != prev else str(start))
+            start = prev = n
+    if start is not None:
+        parts.append(f"{start}–{prev}" if start != prev else str(start))
+    return "pages " + ", ".join(parts)
+
+
 def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
     by_page: dict[int, list[dict[str, Any]]] = {}
     for m in materials:
@@ -84,7 +107,7 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
     for p in pages:
         n = p["page_number"]
         text = _page_text(p)
-        refs = SAMPLE_REF.findall(text)
+        refs = find_sample_refs(text)
         if p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs:
             audit.add("lignes_non_extraites", "critical",
                       f"Page avec tableau et {len(refs)} référence(s) de prélèvement mais aucune ligne recensée",
@@ -95,7 +118,7 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
             first_next = by_page.get(n + 1, [])
             tail = last_rows[-1] if last_rows else None
             incomplete = tail is not None and (tail["status"] == "A_VERIFIER" or tail["material"].startswith("À vérifier"))
-            if incomplete or (not first_next and SAMPLE_REF.search(_page_text(nxt) or "")):
+            if incomplete or (not first_next and find_sample_refs(_page_text(nxt) or "")):
                 audit.add("tableau_coupe", "warning",
                           f"Tableau continu entre les pages {n} et {n + 1} : vérifier la ligne à cheval",
                           n, (tail or {}).get("source_excerpt") or shorten(text[-300:], 300))
@@ -135,6 +158,10 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
         return 0
     lab_text = {p["page_number"]: _page_text(p) for p in lab_pages}
     known = {norm_ref(m["sample_ref"]) for m in materials if m.get("sample_ref")}
+    for m in materials:  # n° d'analyse (« 12 » ou « 12, 13 ») : connus aussi
+        for part in re.split(r"[,;\s]+", m.get("lab_ref") or ""):
+            if part:
+                known.add(norm_ref(part))
     completed = 0
 
     for m in materials:
@@ -171,7 +198,9 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
                 break
 
     for n, t in lab_text.items():
-        for ref in sorted(set(SAMPLE_REF.findall(t))):
+        # Seules les lignes de résultat comptent (pas les références de normes ou de décrets)
+        result_lines = "\n".join(l for l in t.splitlines() if RESULT_LINE.search(l))
+        for ref in sorted(set(find_sample_refs(result_lines))):
             if norm_ref(ref) not in known and len(norm_ref(ref)) >= 2:
                 line = next((l for l in t.splitlines() if ref in l), "")
                 audit.add("prelevement_non_recense", "critical",
@@ -340,7 +369,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
 
     _fill_from_document(ctx, document)
     pages = sorted(
-        db.select("document_pages", "page_number, native_text, ocr_text, vision_text, has_table, is_lab_page, is_sketch_candidate",
+        db.select("document_pages", "page_number, native_text, ocr_text, vision_text, has_table, is_lab_page, is_sketch_candidate, needs_vision",
                   document_id=document["id"]),
         key=lambda p: p["page_number"],
     )
@@ -356,6 +385,13 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
         audit.add("pages_non_traitees", "critical",
                   f"{len(missing)} page(s) sans extraction : {', '.join(map(str, missing[:50]))}"
                   + (" …" if len(missing) > 50 else ""), missing[0])
+
+    unread = [p["page_number"] for p in pages if p.get("needs_vision") and not p.get("vision_text")]
+    if unread:
+        audit.add("pages_scannees_non_lues", "critical",
+                  f"{len(unread)} page(s) scannée(s) dont le contenu n'a pas pu être lu ({_ranges(unread)}) : "
+                  "bulletins d'analyse ou tableaux éventuels à contrôler visuellement "
+                  "(lecture possible avec l'OCR du worker continu ou la lecture IA)", unread[0])
 
     ctx.keepalive()
     _check_pages(audit, pages, materials)

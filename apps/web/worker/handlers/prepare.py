@@ -9,6 +9,7 @@ from ..pdf_utils import open_pdf
 from ..text_utils import (
     DOSSIER_PATTERN,
     DOSSIER_PATTERN_2,
+    HEADER_DATE_PATTERN,
     REPORT_DATE_PATTERN,
     REPORT_PATTERNS,
     parse_date,
@@ -83,7 +84,25 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
                 doubts.append(f"Date du rapport lue « {raw} » mais non interprétable")
             break
     else:
-        doubts.append("Date du rapport non trouvée dans les premières pages")
+        # Repli : « Date : jj/mm/aaaa » répété à l'identique dans l'en-tête de plusieurs pages
+        header_dates: dict[str, list[tuple[int, str]]] = {}
+        for number, text in pages:
+            m = HEADER_DATE_PATTERN.search(text)
+            if m:
+                header_dates.setdefault(m.group(1), []).append((number, _context_excerpt(text, m.start(), m.end())))
+        repeated = [(raw, hits) for raw, hits in header_dates.items() if len(hits) >= 2]
+        if len(repeated) == 1 and parse_date(repeated[0][0]):
+            raw, hits = repeated[0]
+            values["report_date_raw"] = raw
+            values["report_date"] = parse_date(raw).isoformat()
+            sources["report_date"] = {
+                "page": hits[0][0],
+                "excerpt": hits[0][1],
+                "source": f"en-tête « Date : » identique sur {len(hits)} pages",
+            }
+            doubts.append(f"Date du rapport prise dans l'en-tête des pages ({raw}) : à confirmer")
+        else:
+            doubts.append("Date du rapport non trouvée dans les premières pages")
 
     return values, sources, doubts
 

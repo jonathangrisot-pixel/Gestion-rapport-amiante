@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pymupdf
 
 from .errors import PermanentError
-from .text_utils import LAB_KEYWORDS, SKETCH_KEYWORDS
+from .text_utils import SKETCH_KEYWORDS, lab_score
 
 log = logging.getLogger(__name__)
 
@@ -67,40 +67,46 @@ def analyse_page(
     except Exception as exc:  # noqa: BLE001
         result.notes.append(f"Détection de tableaux impossible : {exc}")
 
-    if len(result.native_text) < ocr_min_chars and ocr_enabled:
-        try:
-            tp = page.get_textpage_ocr(language=ocr_language, dpi=300, full=True)
-            ocr = (page.get_text("text", textpage=tp, sort=True) or "").strip()
-            if ocr:
-                result.ocr_text = ocr
-                result.text_source = "ocr"
-            else:
-                result.notes.append("OCR exécuté sans texte reconnu")
-        except Exception as exc:  # noqa: BLE001 - Tesseract absent ou langue manquante
-            result.notes.append(f"OCR indisponible : {exc}")
-
-    text = result.best_text
     page_area = abs(page.rect)
     large_image = False
+    image_cover = 0.0
     try:
         for info in page.get_image_info():
             bbox = pymupdf.Rect(info.get("bbox", (0, 0, 0, 0)))
-            if page_area > 0 and abs(bbox) / page_area > 0.35:
-                large_image = True
-                break
+            if page_area > 0:
+                image_cover = max(image_cover, abs(bbox & page.rect) / page_area)
+        large_image = image_cover > 0.35
     except Exception as exc:  # noqa: BLE001
         result.notes.append(f"Analyse des images impossible : {exc}")
 
-    lab_hits = len(LAB_KEYWORDS.findall(text))
+    # Page scannée : peu de texte natif (souvent seulement l'en-tête) et une image couvrant la page
+    scanned_image = image_cover > 0.4 and len(result.native_text) < 700
+    if (len(result.native_text) < ocr_min_chars or scanned_image) and ocr_enabled:
+        try:
+            tp = page.get_textpage_ocr(language=ocr_language, dpi=300, full=True)
+            ocr = (page.get_text("text", textpage=tp, sort=True) or "").strip()
+            if ocr and len(ocr) > len(result.native_text):
+                result.ocr_text = ocr
+                result.text_source = "ocr"
+            elif not ocr:
+                result.notes.append("OCR exécuté sans texte reconnu")
+        except Exception as exc:  # noqa: BLE001 - Tesseract absent ou langue manquante
+            result.notes.append(f"OCR indisponible : {exc}")
+    if scanned_image and result.text_source == "native":
+        result.notes.append("Page scannée (image) : seul l'en-tête est lisible en texte, contenu non lu")
+
+    text = result.best_text
+    lab_hits = lab_score(text)
     result.is_lab_page = lab_hits >= 2
     result.is_sketch_candidate = bool(
         (SKETCH_KEYWORDS.search(text) and (result.drawing_count > 80 or large_image))
         or (result.drawing_count > 400 and len(text) < 1500)
-        or (large_image and len(text) < 300)
+        or (large_image and len(text) < 300 and not scanned_image)
     )
     scanned = result.text_source != "native"
     result.needs_vision = bool(
-        (scanned and (result.has_table or result.is_lab_page or len(text) < ocr_min_chars))
+        (scanned_image and result.text_source == "native")
+        or (scanned and (result.has_table or result.is_lab_page or len(text) < ocr_min_chars))
         or (result.has_table and len(text) < 200)
     )
     return result

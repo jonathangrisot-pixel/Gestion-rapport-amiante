@@ -14,6 +14,8 @@ from ..text_utils import (
     shorten,
     text_contains,
 )
+from ..pdf_utils import open_pdf
+from ..tables import TableState, extract_page_tables, rows_to_materials
 from . import heuristics
 
 log = logging.getLogger(__name__)
@@ -74,8 +76,11 @@ def validate_material(
         row["status"] = "A_VERIFIER"
 
     # 2. Les références doivent figurer dans le texte du lot (jamais inventées / complétées)
+    verified = set(raw.get("_verified_fields") or [])
     for field in REF_FIELDS:
         value = row.get(field)
+        if field in verified:
+            continue  # lu à sa position dans le tableau (ex. n° d'analyse « 4 » trop court pour la recherche textuelle)
         if value and not text_contains(batch_text, value):
             anomalies.append(_anomaly(document, task, page, "champ_non_precise", "warning",
                                       f"Valeur « {value} » proposée pour {field} non retrouvée dans le texte : remplacée par « {NON_PRECISE} »",
@@ -154,6 +159,42 @@ def _apply_llm_metadata(ctx: WorkerContext, document: dict[str, Any], meta: dict
         document.update(update)
 
 
+def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last: int,
+                 raw_materials: list[dict[str, Any]], anomalies: list[dict[str, Any]], task: dict[str, Any]) -> set[int]:
+    """Lit les tableaux de synthèse du lot dans le PDF. Retourne les pages où un tableau a été reconnu."""
+    db = ctx.db
+    table_pages: set[int] = set()
+    try:
+        pdf = open_pdf(db.cached_pdf(document))
+    except Exception as exc:  # noqa: BLE001 - lecture ligne à ligne en repli
+        anomalies.append(_anomaly(document, task, first, "champ_non_precise", "info",
+                                  f"Lecture des tableaux impossible ({exc}) : lecture ligne à ligne utilisée", None))
+        return table_pages
+    try:
+        # Les pages précédant le lot donnent la section et les colonnes d'un tableau qui continue
+        state = TableState()
+        for number in range(max(1, first - 6), min(last, pdf.page_count) + 1):
+            ctx.keepalive()
+            page_tables = extract_page_tables(pdf[number - 1], state)
+            if number < first or not page_tables.headers_found:
+                continue
+            table_pages.add(number)
+            for m in rows_to_materials(page_tables.rows):
+                annotations, struck = m.pop("_annotations", []), m.pop("_struck", False)
+                m.pop("_section", None)
+                m["_verified_fields"] = ["lab_ref", "sample_ref"]
+                raw_materials.append(m)
+                if annotations or struck:
+                    detail = f" : « {' '.join(annotations)} »" if annotations else ""
+                    anomalies.append(_anomaly(
+                        document, task, number, "correction_manuscrite", "warning",
+                        f"Ligne corrigée ou annotée sur le PDF{detail}{' (texte barré)' if struck else ''} : "
+                        "vérifier la valeur retenue", m.get("source_excerpt")))
+    finally:
+        pdf.close()
+    return table_pages
+
+
 def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     db = ctx.db
     document = db.get_document(task["document_id"])
@@ -161,7 +202,7 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
 
     page_rows = (
         db.table("document_pages")
-        .select("page_number, native_text, ocr_text, vision_text, is_lab_page, has_table")
+        .select("page_number, native_text, ocr_text, vision_text, is_lab_page, has_table, image_count")
         .eq("document_id", document["id"])
         .gte("page_number", first)
         .lte("page_number", last + 1)
@@ -172,6 +213,7 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     )
     texts = {r["page_number"]: _page_text(r) for r in page_rows}
     lab_pages = {r["page_number"] for r in page_rows if r["is_lab_page"]}
+    image_counts = {r["page_number"]: r.get("image_count") or 0 for r in page_rows}
     batch_pages = [(n, texts.get(n, "")) for n in range(first, last + 1)]
     context_pages = [(n, t) for n, t in texts.items() if n > last]
     batch_text = "\n".join(t for _, t in batch_pages) + "\n" + "\n".join(t for _, t in context_pages)
@@ -209,9 +251,14 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
             method = "regles"
 
     if method == "regles":
+        table_pages = _read_tables(ctx, document, first, last, raw_materials, anomalies, task)
         for number, text in batch_pages:
-            raw_materials.extend(heuristics.extract_rows(number, text, number in lab_pages))
             raw_rooms.extend(heuristics.extract_rooms(number, text))
+            if number in table_pages:
+                continue  # page lue cellule par cellule : pas de lecture ligne à ligne en double
+            if heuristics.is_illustration_page(text, image_counts.get(number, 0)):
+                continue  # album photo / fiche : illustre des matériaux déjà recensés
+            raw_materials.extend(heuristics.extract_rows(number, text, number in lab_pages))
 
     ctx.keepalive()
     materials = [

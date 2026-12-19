@@ -9,7 +9,7 @@ from ..text_utils import (
     NON_PRECISE,
     POSITIVE,
     ROOM_HINT,
-    SAMPLE_REF,
+    find_sample_refs,
     TECH_DOC,
     JUDGEMENT,
     detect_mode,
@@ -56,6 +56,23 @@ def _clean_material(line: str, ref: str | None, room: str | None = None) -> str:
     return shorten(value, 200) or ""
 
 
+ILLUSTRATION_LABEL = re.compile(r"^\s*mat[ée]riau\s*:", re.IGNORECASE | re.MULTILINE)
+
+
+def is_illustration_page(text: str, image_count: int) -> bool:
+    """Fiche photo / album : reprend des matériaux déjà recensés dans la synthèse (pas de nouvelle ligne)."""
+    if re.search(r"album\s+photo", text or "", re.IGNORECASE):
+        return True
+    if image_count >= 10 and len(text or "") < 800:
+        return True  # planche de photos
+    return image_count >= 2 and len(ILLUSTRATION_LABEL.findall(text or "")) >= 1 and len(text or "") < 1500
+
+
+def _first_ref(line: str) -> str | None:
+    refs = find_sample_refs(line)
+    return refs[0] if refs else None
+
+
 def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[str, Any]]:
     """Une ligne de texte contenant un statut explicite (et/ou une référence de prélèvement) = un matériau candidat."""
     if is_lab_page:
@@ -70,24 +87,30 @@ def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[st
             i += 1
             continue
         has_status = bool(POSITIVE.search(line) or NEGATIVE.search(line))
-        ref_match = SAMPLE_REF.search(line)
+        ref_value = _first_ref(line)
         has_hint = bool(JUDGEMENT.search(line) or TECH_DOC.search(line))
         joined = line
         # Ligne coupée : référence sans statut -> on tente la ligne suivante
-        if ref_match and not has_status and i + 1 < len(lines):
+        if ref_value and not has_status and i + 1 < len(lines):
             nxt = lines[i + 1].strip()
-            if (POSITIVE.search(nxt) or NEGATIVE.search(nxt)) and not SAMPLE_REF.search(nxt):
+            if (POSITIVE.search(nxt) or NEGATIVE.search(nxt)) and not _first_ref(nxt):
                 joined = f"{line} {nxt}"
                 has_status = True
                 i += 1
-        if not has_status and not (ref_match and has_hint):
+        if not has_status and not (ref_value and has_hint):
             i += 1
             continue
 
-        ref = ref_match.group(1).strip() if ref_match else None
+        ref = ref_value
         status = detect_status(joined)
         mode = detect_mode(joined, has_sample_ref=bool(ref))
         room = _room_from(joined)
+        if not ref and not room:
+            i += 1
+            continue  # statut sans localisation ni référence (phrase de conclusion, recommandation...) : pas une ligne
+        if len(joined) > 220 and not ref:
+            i += 1
+            continue  # paragraphe de texte, pas une ligne de tableau
         material = _clean_material(joined, ref, room)
         uncertain = ["material_type", "lab_ref"]
         if not material:
