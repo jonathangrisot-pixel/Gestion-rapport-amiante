@@ -10,6 +10,7 @@ from ..text_utils import (
     DOSSIER_PATTERN,
     DOSSIER_PATTERN_2,
     HEADER_DATE_PATTERN,
+    HEADER_REPORT_NUMBER_PATTERN,
     REPORT_DATE_PATTERN,
     REPORT_PATTERNS,
     parse_date,
@@ -65,7 +66,22 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
             }
             break
     else:
-        doubts.append("N° de dossier non trouvé dans les premières pages")
+        for number, text in pages:
+            m = HEADER_REPORT_NUMBER_PATTERN.search(text)
+            if m:
+                values["dossier_number"] = m.group(1).strip(" .-/")
+                sources["dossier_number"] = {
+                    "page": number,
+                    "excerpt": _context_excerpt(text, m.start(), m.end()),
+                    "source": "en-tête de page « Rap. N° »",
+                }
+                doubts.append(
+                    f"N° de dossier lu dans l'en-tête des pages ({values['dossier_number']}) : "
+                    "il peut y être tronqué, à confirmer"
+                )
+                break
+        else:
+            doubts.append("N° de dossier non trouvé dans les premières pages")
 
     for number, text in pages:
         m = REPORT_DATE_PATTERN.search(text)

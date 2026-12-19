@@ -124,6 +124,17 @@ DOSSIER_PATTERN_2 = re.compile(
     r"(?:dossier|rapport|mission)\s*(?:n[°ºo]\.?|num[ée]ro)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})",
     re.IGNORECASE,
 )
+# En-tête de page des rapports : « Rap. N° : A317214493_1_Ec » (souvent tronqué par la cellule)
+HEADER_REPORT_NUMBER_PATTERN = re.compile(
+    r"(?:^|\n)\s*Rap(?:port)?\.?\s*N[°ºo]\.?\s*:\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})", re.IGNORECASE
+)
+# Tableau « liste des parties de l'immeuble visitées » : codes de salles, pas des prélèvements
+VISITED_PARTS_PATTERN = re.compile(
+    # le texte trié par position intercale les colonnes : tolère du texte entre les mots-clés
+    r"parties\s+(?:de\s+l['’]\s*immeuble[\s\S]{0,250}?)?visit[ée]es|locaux\s+(?:non\s+)?visit[ée]s"
+    r"|liste\s+des\s+diff[ée]rents\s+rep[ée]rages",
+    re.IGNORECASE,
+)
 HEADER_DATE_PATTERN = re.compile(r"(?:^|\n)\s*Date\s*:\s*(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})", re.IGNORECASE)
 REPORT_DATE_PATTERN = re.compile(
     r"(?:date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"

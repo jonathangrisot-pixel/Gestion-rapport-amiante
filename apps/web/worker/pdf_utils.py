@@ -109,6 +109,10 @@ def analyse_page(
         or (scanned and (result.has_table or result.is_lab_page or len(text) < ocr_min_chars))
         or (result.has_table and len(text) < 200)
     )
+    if result.needs_vision and result.is_sketch_candidate and not result.is_lab_page:
+        # Plan / croquis scanné : extrait dans l'onglet Croquis, pas de texte à lire
+        result.needs_vision = False
+        result.notes.append("Page scannée identifiée comme plan ou croquis : contrôle visuel dans l'onglet Croquis")
     return result
 
 

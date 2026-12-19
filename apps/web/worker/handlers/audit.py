@@ -22,6 +22,7 @@ from ..pdf_utils import open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
     SKETCH_KEYWORDS,
+    VISITED_PARTS_PATTERN,
     detect_status,
     norm,
     norm_ref,
@@ -108,7 +109,8 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
         n = p["page_number"]
         text = _page_text(p)
         refs = find_sample_refs(text)
-        if p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs:
+        if (p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs
+                and not VISITED_PARTS_PATTERN.search(text)):
             audit.add("lignes_non_extraites", "critical",
                       f"Page avec tableau et {len(refs)} référence(s) de prélèvement mais aucune ligne recensée",
                       n, ", ".join(sorted(set(refs))[:15]))
@@ -118,7 +120,9 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
             first_next = by_page.get(n + 1, [])
             tail = last_rows[-1] if last_rows else None
             incomplete = tail is not None and (tail["status"] == "A_VERIFIER" or tail["material"].startswith("À vérifier"))
-            if incomplete or (not first_next and find_sample_refs(_page_text(nxt) or "")):
+            next_text = _page_text(nxt) or ""
+            if incomplete or (not first_next and find_sample_refs(next_text)
+                              and not VISITED_PARTS_PATTERN.search(next_text)):
                 audit.add("tableau_coupe", "warning",
                           f"Tableau continu entre les pages {n} et {n + 1} : vérifier la ligne à cheval",
                           n, (tail or {}).get("source_excerpt") or shorten(text[-300:], 300))
