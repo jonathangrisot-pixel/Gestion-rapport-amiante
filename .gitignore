@@ -1,0 +1,42 @@
+# Dépendances
+node_modules/
+.pnp
+.pnp.js
+
+# Next.js / build
+apps/web/.next/
+apps/web/out/
+apps/web/next-env.d.ts
+*.tsbuildinfo
+.vercel
+
+# Environnements (ne JAMAIS commiter de secrets)
+.env
+.env.local
+.env.*.local
+apps/web/.env.local
+apps/worker/.env
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# Supabase CLI
+supabase/.branches/
+supabase/.temp/
+
+# Fichiers de travail locaux (PDF clients, exports)
+tmp/
+*.pdf
+!apps/web/public/**/*.pdf
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

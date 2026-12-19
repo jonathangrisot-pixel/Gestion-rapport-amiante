@@ -1,0 +1,313 @@
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { collectLinks, type UnlinkedRow } from "@/lib/export/anchors";
+import { DEFAULT_COLUMNS, FIELD_MAP, buildItems, type ExportItem } from "@/lib/export/fields";
+import { buildWordHtml } from "@/lib/export/html";
+import { STATUS_LABELS, formatDateTime } from "@/lib/labels";
+import { BUCKETS } from "@/lib/pipeline";
+import { getBrowserSupabase } from "@/lib/supabase/client";
+import type {
+  DocumentRow,
+  ExportRow,
+  ExportTemplate,
+  Material,
+  MaterialStatus,
+  PdfLinkRequest,
+  TemplateColumn,
+} from "@/lib/types";
+
+const ANCHOR_FIELDS = [
+  { key: "sample_ref", label: "N° prélèvement (sinon désignation)" },
+  { key: "lab_ref", label: "N° analyse / labo (sinon désignation)" },
+  { key: "material", label: "Désignation du matériau (25 premiers caractères)" },
+  { key: "index", label: "N° de ligne" },
+];
+
+function anchorFor(item: ExportItem, field: string): string {
+  const m = item.material;
+  if (field === "index") return String(item.index);
+  if (field === "sample_ref" && m.sample_ref) return m.sample_ref;
+  if (field === "lab_ref" && m.lab_ref) return m.lab_ref;
+  return m.material.slice(0, 25).trim();
+}
+
+export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId: string; buildingName: string; readOnly: boolean }) {
+  const supabase = getBrowserSupabase();
+  const [templates, setTemplates] = useState<ExportTemplate[]>([]);
+  const [materials, setMaterials] = useState<Material[]>([]);
+  const [documents, setDocuments] = useState<DocumentRow[]>([]);
+  const [exportsList, setExportsList] = useState<ExportRow[]>([]);
+  const [linkRequests, setLinkRequests] = useState<PdfLinkRequest[]>([]);
+  const [templateId, setTemplateId] = useState("");
+  const [format, setFormat] = useState<"xlsx" | "docx">("docx");
+  const [statuses, setStatuses] = useState<MaterialStatus[]>([]);
+  const [withLinks, setWithLinks] = useState(true);
+  const [withHeader, setWithHeader] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [unlinked, setUnlinked] = useState<UnlinkedRow[]>([]);
+  const [pdfFile, setPdfFile] = useState<File | null>(null);
+  const [minPage, setMinPage] = useState(122);
+  const [anchorField, setAnchorField] = useState("sample_ref");
+  const [eyeText, setEyeText] = useState("");
+
+  const load = useCallback(async () => {
+    const all: Material[] = [];
+    for (let from = 0; ; from += 1000) {
+      const { data } = await supabase.from("materials").select("*").eq("building_id", buildingId).eq("is_active", true).order("id").range(from, from + 999);
+      all.push(...((data ?? []) as Material[]));
+      if (!data || data.length < 1000) break;
+    }
+    const [{ data: t }, { data: d }, { data: e }, { data: l }] = await Promise.all([
+      supabase.from("export_templates").select("*").order("name"),
+      supabase.from("documents").select("*").eq("building_id", buildingId),
+      supabase.from("exports").select("*").eq("building_id", buildingId).order("created_at", { ascending: false }).limit(30),
+      supabase.from("pdf_link_requests").select("*").eq("building_id", buildingId).order("created_at", { ascending: false }).limit(10),
+    ]);
+    setMaterials(all);
+    setTemplates((t ?? []) as ExportTemplate[]);
+    setDocuments((d ?? []) as DocumentRow[]);
+    setExportsList((e ?? []) as ExportRow[]);
+    setLinkRequests((l ?? []) as PdfLinkRequest[]);
+  }, [supabase, buildingId]);
+
+  useEffect(() => { void load(); }, [load]);
+
+  const pendingLinks = linkRequests.some((r) => r.status === "pending" || r.status === "running");
+  useEffect(() => {
+    if (!pendingLinks) return;
+    const t = setInterval(() => void load(), 4000);
+    return () => clearInterval(t);
+  }, [pendingLinks, load]);
+
+  const template = templates.find((t) => t.id === templateId) ?? null;
+  const columns: TemplateColumn[] = useMemo(() => {
+    if (template && template.mapping.columns.length > 0) return template.mapping.columns;
+    return DEFAULT_COLUMNS.map((field, i) => ({
+      field,
+      header: FIELD_MAP.get(field)?.label ?? field,
+      target: format === "xlsx" ? String.fromCharCode(65 + i) : String(i + 1),
+    }));
+  }, [template, format]);
+
+  const items = useMemo(() => {
+    const filtered = statuses.length ? materials.filter((m) => statuses.includes(m.status)) : materials;
+    return buildItems(filtered, documents);
+  }, [materials, documents, statuses]);
+
+  const bookmarks = useMemo(() => {
+    const { targets } = collectLinks(items, template?.mapping.bookmarkPrefixReport, template?.mapping.bookmarkPrefixAnalysis);
+    const map = new Map<string, string>();
+    for (const t of targets.values()) map.set(t.bookmark, `${t.kind === "rapport" ? "Rapport n°" : "Analyse"} ${t.ref}`);
+    return Array.from(map.entries()).sort();
+  }, [items, template]);
+
+  function toggleStatus(s: MaterialStatus) {
+    setStatuses((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]));
+  }
+
+  async function runExport() {
+    setBusy(true); setError(null); setMessage(null);
+    const res = await fetch(`/api/buildings/${buildingId}/export`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ format, templateId: templateId || null, withLinks, statuses }),
+    });
+    setBusy(false);
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      setError(body.error ?? `Erreur ${res.status}`);
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `Reprise amiante - ${buildingName}.${format}`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setMessage(`${res.headers.get("x-rows")} ligne(s) exportée(s). Lignes sans lien « petit œil » : ${res.headers.get("x-unlinked") ?? 0}.`);
+    await load();
+  }
+
+  async function copyForWord() {
+    setError(null);
+    const { html, text, unlinked: missing } = buildWordHtml(items, {
+      columns, withHeader, withLinks,
+      prefixReport: template?.mapping.bookmarkPrefixReport,
+      prefixAnalysis: template?.mapping.bookmarkPrefixAnalysis,
+    });
+    try {
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "text/html": new Blob([html], { type: "text/html" }),
+          "text/plain": new Blob([text], { type: "text/plain" }),
+        }),
+      ]);
+      setUnlinked(missing);
+      setMessage(`Tableau copié (${items.length} ligne(s)). Collez-le dans Word avec Ctrl+V.${withLinks ? ` ${missing.length} ligne(s) sans lien.` : ""}`);
+    } catch (e) {
+      setError(`Copie impossible (autorisez le presse-papiers) : ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function requestPdfLinks() {
+    if (!pdfFile) return;
+    setBusy(true); setError(null); setMessage(null);
+    const path = `${buildingId}/source-${crypto.randomUUID()}.pdf`;
+    const { error: upErr } = await supabase.storage.from(BUCKETS.exports).upload(path, pdfFile, { contentType: "application/pdf" });
+    if (upErr) { setBusy(false); setError(upErr.message); return; }
+    const rows = items.map((item) => ({
+      index: item.index,
+      label: `Ligne ${item.index} — ${item.material.material}`.slice(0, 160),
+      anchor: anchorFor(item, anchorField),
+      report_ref: item.material.dossier_number ?? item.document?.dossier_number ?? null,
+      analysis_ref: item.material.lab_ref ?? item.material.sample_ref ?? null,
+    }));
+    const { error: insErr } = await supabase.from("pdf_link_requests").insert({
+      building_id: buildingId, source_path: path, min_page: minPage,
+      rows: { eye_text: eyeText.trim() || null, rows },
+    });
+    setBusy(false);
+    if (insErr) { await supabase.storage.from(BUCKETS.exports).remove([path]); setError(insErr.message); return; }
+    setMessage("PDF envoyé : les liens sont ajoutés par le worker (suivi ci-dessous).");
+    setPdfFile(null);
+    await load();
+  }
+
+  async function download(path: string) {
+    const { data, error: err } = await supabase.storage.from(BUCKETS.exports).createSignedUrl(path, 600, { download: true });
+    if (err || !data) { setError(err?.message ?? "Lien indisponible"); return; }
+    window.location.href = data.signedUrl;
+  }
+
+  return (
+    <div className="space-y-6">
+      <section className="card space-y-3">
+        <h2 className="font-semibold">Export sur mon modèle</h2>
+        <div className="grid gap-3 md:grid-cols-4">
+          <label className="block text-sm md:col-span-2">
+            <span className="text-xs text-slate-500">Modèle</span>
+            <select className="input" value={templateId} onChange={(e) => {
+              setTemplateId(e.target.value);
+              const t = templates.find((x) => x.id === e.target.value);
+              if (t) setFormat(t.format);
+            }}>
+              <option value="">Sans modèle (colonnes par défaut)</option>
+              {templates.map((t) => <option key={t.id} value={t.id}>{t.name} (.{t.format})</option>)}
+            </select>
+            <Link href="/modeles" className="text-xs text-brand-700 hover:underline">Gérer mes modèles et le mapping des colonnes</Link>
+          </label>
+          <label className="block text-sm">
+            <span className="text-xs text-slate-500">Format</span>
+            <select className="input" value={format} disabled={!!template} onChange={(e) => setFormat(e.target.value as "xlsx" | "docx")}>
+              <option value="docx">Word (.docx)</option>
+              <option value="xlsx">Excel (.xlsx)</option>
+            </select>
+          </label>
+          <div className="text-sm">
+            <span className="text-xs text-slate-500">Statuts exportés</span>
+            {(Object.keys(STATUS_LABELS) as MaterialStatus[]).map((s) => (
+              <label key={s} className="block"><input type="checkbox" checked={statuses.length === 0 || statuses.includes(s)} onChange={() => toggleStatus(s)} /> {STATUS_LABELS[s]}</label>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-4 text-sm">
+          <label><input type="checkbox" checked={withLinks} onChange={(e) => setWithLinks(e.target.checked)} /> Hyperliens « petit œil » vers les signets (rapport si n° présent, sinon analyse)</label>
+          <label><input type="checkbox" checked={withHeader} onChange={(e) => setWithHeader(e.target.checked)} /> Inclure l&apos;en-tête dans la copie</label>
+        </div>
+        <p className="text-xs text-slate-500">
+          Colonnes : {columns.map((c) => `${c.target} = ${c.header || FIELD_MAP.get(c.field)?.label}`).join(" · ")} — {items.length} ligne(s)
+        </p>
+        <div className="flex flex-wrap gap-2">
+          <button className="btn-primary" type="button" onClick={() => void copyForWord()} disabled={items.length === 0}>Copier le tableau pour Word</button>
+          <button className="btn-secondary" type="button" onClick={() => void runExport()} disabled={busy || readOnly || items.length === 0}>
+            {busy ? "Génération…" : `Télécharger le .${format}`}
+          </button>
+        </div>
+        {message && <p className="rounded-md bg-emerald-50 p-2 text-sm text-emerald-800">{message}</p>}
+        {error && <p className="rounded-md bg-red-50 p-2 text-sm text-red-700">{error}</p>}
+        {unlinked.length > 0 && (
+          <details className="text-sm" open>
+            <summary className="cursor-pointer font-medium text-amber-700">Lignes non liées ({unlinked.length})</summary>
+            <ul className="mt-1 list-disc pl-5 text-xs">{unlinked.map((u) => <li key={u.index}>{u.label} — {u.reason}</li>)}</ul>
+          </details>
+        )}
+        {withLinks && bookmarks.length > 0 && (
+          <details className="text-sm">
+            <summary className="cursor-pointer">Signets attendus dans votre document Word ({bookmarks.length})</summary>
+            <p className="mt-1 text-xs text-slate-500">Créez ces signets (Insertion › Signet) sur la page de chaque rapport / analyse : les icônes œil pointeront dessus.</p>
+            <ul className="mt-1 grid gap-0.5 text-xs md:grid-cols-2">{bookmarks.map(([b, label]) => <li key={b}><code>{b}</code> → {label}</li>)}</ul>
+          </details>
+        )}
+      </section>
+
+      <section className="card space-y-3">
+        <h2 className="font-semibold">Hyperliens « petit œil » dans le PDF final (PyMuPDF)</h2>
+        <p className="text-xs text-slate-500">
+          Déposez le PDF final (tableau + annexes). Pour chaque ligne, le worker retrouve la ligne du tableau, pose le lien sur l&apos;icône œil et cible la
+          première page strictement supérieure à la borne contenant le n° de rapport (sinon la référence d&apos;analyse). Les lignes non liées sont listées.
+        </p>
+        <div className="grid gap-3 md:grid-cols-4">
+          <input type="file" accept="application/pdf" className="input md:col-span-2" onChange={(e) => setPdfFile(e.target.files?.[0] ?? null)} />
+          <label className="block text-sm"><span className="text-xs text-slate-500">Cible après la page (borne minimale)</span>
+            <input type="number" min={1} className="input" value={minPage} onChange={(e) => setMinPage(Math.max(1, Number(e.target.value) || 1))} />
+          </label>
+          <label className="block text-sm"><span className="text-xs text-slate-500">Repérer la ligne par</span>
+            <select className="input" value={anchorField} onChange={(e) => setAnchorField(e.target.value)}>
+              {ANCHOR_FIELDS.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
+            </select>
+          </label>
+          <label className="block text-sm md:col-span-2"><span className="text-xs text-slate-500">Texte de l&apos;icône œil dans le PDF (facultatif, ex. « 👁 »)</span>
+            <input className="input" value={eyeText} onChange={(e) => setEyeText(e.target.value)} />
+          </label>
+        </div>
+        <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly} onClick={() => void requestPdfLinks()}>Générer le PDF avec liens</button>
+        {linkRequests.length > 0 && (
+          <table className="table-base">
+            <thead><tr><th>Demande</th><th>Statut</th><th>Résultat</th><th></th></tr></thead>
+            <tbody>
+              {linkRequests.map((r) => (
+                <tr key={r.id}>
+                  <td className="text-xs">{formatDateTime(r.created_at)} · cible &gt; p. {r.min_page}</td>
+                  <td className="text-xs">{r.status}{r.last_error ? ` — ${r.last_error}` : ""}</td>
+                  <td className="text-xs">
+                    {r.result ? `${r.result.linked ?? 0} lien(s)` : "—"}
+                    {r.result?.unlinked && r.result.unlinked.length > 0 && (
+                      <details><summary className="cursor-pointer text-amber-700">{r.result.unlinked.length} ligne(s) non liée(s)</summary>
+                        <ul className="list-disc pl-4">{r.result.unlinked.map((u) => <li key={u.index}>{u.label} — {u.reason}</li>)}</ul>
+                      </details>
+                    )}
+                  </td>
+                  <td>{r.result_path && <button className="btn-ghost text-xs" type="button" onClick={() => void download(r.result_path as string)}>Télécharger</button>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+
+      <section className="card">
+        <h2 className="mb-2 font-semibold">Exports archivés</h2>
+        {exportsList.length === 0 ? <p className="text-sm text-slate-500">Aucun export.</p> : (
+          <table className="table-base">
+            <thead><tr><th>Date</th><th>Format</th><th>Lignes non liées</th><th></th></tr></thead>
+            <tbody>
+              {exportsList.map((e) => (
+                <tr key={e.id}>
+                  <td>{formatDateTime(e.created_at)}</td>
+                  <td>.{e.format}</td>
+                  <td className="text-xs">{e.unlinked_rows.length}</td>
+                  <td><button className="btn-ghost text-xs" type="button" onClick={() => void download(e.storage_path)}>Télécharger</button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+    </div>
+  );
+}

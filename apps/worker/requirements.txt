@@ -1,0 +1,4 @@
+pymupdf>=1.26,<3
+supabase>=2.20,<3
+anthropic>=2.23,<3
+python-dotenv>=1.0,<2

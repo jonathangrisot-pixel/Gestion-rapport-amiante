@@ -1,0 +1,21 @@
+{
+  "name": "amiante-reprise",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Reprise d'historique amiante (DTA, RAT, RAD) : import PDF multi-passes, traçabilité, doublons, croquis, export sur modèle.",
+  "workspaces": [
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace apps/web",
+    "build": "npm run build --workspace apps/web",
+    "start": "npm run start --workspace apps/web",
+    "lint": "npm run lint --workspace apps/web",
+    "typecheck": "npm run typecheck --workspace apps/web",
+    "db:push": "supabase db push",
+    "db:reset": "supabase db reset"
+  },
+  "engines": {
+    "node": ">=20.9.0"
+  }
+}

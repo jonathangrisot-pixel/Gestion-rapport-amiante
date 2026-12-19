@@ -1,0 +1,258 @@
+"""Passe 2 : recensement exhaustif (positifs, négatifs, hors analyse, à vérifier) avec contrôle anti-hallucination."""
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from ..context import WorkerContext
+from ..llm import LlmUnavailable
+from ..text_utils import (
+    NON_PRECISE,
+    detect_status,
+    excerpt_supported,
+    parse_date,
+    shorten,
+    text_contains,
+)
+from . import heuristics
+
+log = logging.getLogger(__name__)
+
+REF_FIELDS = ("sample_ref", "lab_ref", "dossier_number", "justification_ref")
+
+
+def _page_text(row: dict[str, Any]) -> str:
+    return row.get("vision_text") or row.get("ocr_text") or row.get("native_text") or ""
+
+
+def _anomaly(document: dict[str, Any], task: dict[str, Any], page: int | None, category: str, severity: str,
+             reason: str, excerpt: str | None) -> dict[str, Any]:
+    return {
+        "building_id": document["building_id"],
+        "document_id": document["id"],
+        "job_id": task["job_id"],
+        "pass_number": 2,
+        "page_number": page,
+        "category": category,
+        "severity": severity,
+        "reason": reason,
+        "excerpt": shorten(excerpt, 1000),
+    }
+
+
+def validate_material(
+    raw: dict[str, Any],
+    texts: dict[int, str],
+    batch_text: str,
+    document: dict[str, Any],
+    task: dict[str, Any],
+    anomalies: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Vérifie chaque valeur proposée contre le texte source. Retourne la ligne à insérer (ou None si hors lot)."""
+    first, last = int(task["page_from"]), int(task["page_to"])
+    page = raw.get("source_page")
+    if not isinstance(page, int) or page < first or page > last:
+        return None  # ligne d'une page de contexte : elle est traitée par le lot voisin
+    page_text = texts.get(page, "")
+    uncertain = set(raw.get("uncertain_fields") or [])
+    excerpt = shorten(raw.get("source_excerpt"), 400) or ""
+
+    row = {k: raw.get(k) for k in (
+        "material", "material_type", "location", "room", "sample_ref", "lab_ref", "status", "conclusion_mode",
+        "justification", "justification_ref", "dossier_number",
+    )}
+    for key, value in list(row.items()):
+        if isinstance(value, str):
+            value = value.strip()
+            row[key] = value or None
+
+    # 1. L'extrait cité doit exister dans la page
+    if not excerpt_supported(page_text, excerpt):
+        uncertain.update({"source_excerpt", "status"})
+        anomalies.append(_anomaly(document, task, page, "champ_non_precise", "warning",
+                                  "Extrait justificatif non retrouvé tel quel dans la page : ligne à contrôler", excerpt))
+        row["status"] = "A_VERIFIER"
+
+    # 2. Les références doivent figurer dans le texte du lot (jamais inventées / complétées)
+    for field in REF_FIELDS:
+        value = row.get(field)
+        if value and not text_contains(batch_text, value):
+            anomalies.append(_anomaly(document, task, page, "champ_non_precise", "warning",
+                                      f"Valeur « {value} » proposée pour {field} non retrouvée dans le texte : remplacée par « {NON_PRECISE} »",
+                                      excerpt))
+            row[field] = None
+            uncertain.add(field)
+
+    # 3. Statut cohérent avec l'extrait
+    detected = detect_status(excerpt)
+    if row["status"] in ("AMIANTE", "NON_AMIANTE") and detected in ("AMIANTE", "NON_AMIANTE") and detected != row["status"]:
+        anomalies.append(_anomaly(document, task, page, "contradiction", "critical",
+                                  f"Statut proposé {row['status']} contredit par l'extrait ({detected}) : mis « À vérifier »",
+                                  excerpt))
+        row["status"] = "A_VERIFIER"
+        uncertain.add("status")
+
+    if row["status"] not in ("AMIANTE", "NON_AMIANTE", "A_VERIFIER"):
+        row["status"] = "A_VERIFIER"
+    if row["conclusion_mode"] not in ("ANALYSE", "JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "A_VERIFIER"):
+        row["conclusion_mode"] = "A_VERIFIER"
+    if row["status"] == "A_VERIFIER":
+        uncertain.add("status")
+    if row["conclusion_mode"] == "A_VERIFIER":
+        uncertain.add("conclusion_mode")
+    if row["conclusion_mode"] == "ANALYSE" and not (row["sample_ref"] or row["lab_ref"]):
+        uncertain.update({"sample_ref", "lab_ref"})
+    if row["conclusion_mode"] in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE") and not (row["justification"] or row["justification_ref"]):
+        uncertain.add("justification")
+    if not row["material"]:
+        row["material"] = NON_PRECISE
+        uncertain.add("material")
+
+    confidence = max(0.1, round(1 - 0.12 * len(uncertain), 3))
+    return {
+        **row,
+        "building_id": document["building_id"],
+        "document_id": document["id"],
+        "report_type": document.get("report_type") or "A_VERIFIER",
+        "report_date": document.get("report_date"),
+        "dossier_number": row["dossier_number"] or document.get("dossier_number"),
+        "source_page": page,
+        "source_excerpt": excerpt,
+        "extraction_pass": 2,
+        "confidence": confidence,
+        "uncertain_fields": sorted(uncertain),
+    }
+
+
+def _apply_llm_metadata(ctx: WorkerContext, document: dict[str, Any], meta: dict[str, Any], texts: dict[int, str]) -> None:
+    if not meta:
+        return
+    page = meta.get("page")
+    excerpt = meta.get("excerpt")
+    page_text = texts.get(page, "") if isinstance(page, int) else ""
+    if not page_text or not excerpt_supported(page_text, excerpt):
+        return
+    update: dict[str, Any] = {}
+    sources = dict(document.get("metadata_source") or {})
+    origin = {"page": page, "excerpt": shorten(excerpt, 240), "source": "lecture IA vérifiée"}
+    if document.get("report_type") in (None, "A_VERIFIER") and meta.get("report_type"):
+        update["report_type"] = meta["report_type"]
+        sources["report_type"] = origin
+    if not document.get("dossier_number") and meta.get("dossier_number") and text_contains(page_text, meta["dossier_number"]):
+        update["dossier_number"] = meta["dossier_number"].strip()
+        sources["dossier_number"] = origin
+    raw_date = meta.get("report_date_raw")
+    if not document.get("report_date") and raw_date and text_contains(page_text, raw_date):
+        parsed = parse_date(raw_date)
+        if parsed:
+            update["report_date"] = parsed.isoformat()
+            update["report_date_raw"] = raw_date
+            sources["report_date"] = origin
+    if update:
+        update["metadata_source"] = sources
+        ctx.db.table("documents").update(update).eq("id", document["id"]).execute()
+        document.update(update)
+
+
+def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
+    db = ctx.db
+    document = db.get_document(task["document_id"])
+    first, last = int(task["page_from"]), int(task["page_to"])
+
+    page_rows = (
+        db.table("document_pages")
+        .select("page_number, native_text, ocr_text, vision_text, is_lab_page, has_table")
+        .eq("document_id", document["id"])
+        .gte("page_number", first)
+        .lte("page_number", last + 1)
+        .order("page_number")
+        .execute()
+        .data
+        or []
+    )
+    texts = {r["page_number"]: _page_text(r) for r in page_rows}
+    lab_pages = {r["page_number"] for r in page_rows if r["is_lab_page"]}
+    batch_pages = [(n, texts.get(n, "")) for n in range(first, last + 1)]
+    context_pages = [(n, t) for n, t in texts.items() if n > last]
+    batch_text = "\n".join(t for _, t in batch_pages) + "\n" + "\n".join(t for _, t in context_pages)
+
+    anomalies: list[dict[str, Any]] = []
+    missing = [n for n in range(first, last + 1) if n not in texts]
+    for n in missing:
+        anomalies.append(_anomaly(document, task, n, "pages_non_traitees", "critical",
+                                  "Page absente de l'extraction (passe 1) : recensement impossible, contrôle manuel obligatoire", None))
+
+    method = "regles"
+    raw_materials: list[dict[str, Any]] = []
+    raw_rooms: list[dict[str, Any]] = []
+    if ctx.llm is not None and any(t.strip() for _, t in batch_pages):
+        info = (
+            f"type={document.get('report_type') or 'non précisé'}, "
+            f"n° dossier={document.get('dossier_number') or 'non précisé'}, "
+            f"date={document.get('report_date') or 'non précisée'}, fichier={document.get('file_name')}"
+        )
+        try:
+            ctx.keepalive()
+            result = ctx.llm.extract_inventory(batch_pages, context_pages, info)
+            method = "ia"
+            raw_materials = result.get("materials") or []
+            raw_rooms = result.get("rooms") or []
+            _apply_llm_metadata(ctx, document, result.get("metadata") or {}, texts)
+            for note in result.get("notes") or []:
+                if isinstance(note.get("page"), int) and first <= note["page"] <= last:
+                    anomalies.append(_anomaly(document, task, note["page"], note.get("category") or "champ_non_precise",
+                                              "warning", note.get("reason") or "Signalé lors du recensement",
+                                              note.get("excerpt")))
+        except LlmUnavailable as exc:
+            anomalies.append(_anomaly(document, task, first, "champ_non_precise", "info",
+                                      f"Recensement IA indisponible ({exc}) : extraction par règles utilisée", None))
+            method = "regles"
+
+    if method == "regles":
+        for number, text in batch_pages:
+            raw_materials.extend(heuristics.extract_rows(number, text, number in lab_pages))
+            raw_rooms.extend(heuristics.extract_rooms(number, text))
+
+    ctx.keepalive()
+    materials = [
+        m for m in (validate_material(r, texts, batch_text, document, task, anomalies) for r in raw_materials) if m
+    ]
+    rooms = []
+    for r in raw_rooms:
+        page = r.get("source_page")
+        name = (r.get("name") or "").strip()
+        if not isinstance(page, int) or page < first or page > last or not name:
+            continue
+        if not text_contains(texts.get(page, ""), name):
+            continue  # pièce non retrouvée dans le texte : jamais créée
+        rooms.append({
+            "building_id": document["building_id"],
+            "document_id": document["id"],
+            "name": shorten(name, 120),
+            "level": (r.get("level") or None) if text_contains(texts.get(page, ""), r.get("level")) else None,
+            "marker": (r.get("marker") or None) if text_contains(texts.get(page, ""), r.get("marker")) else None,
+            "source_page": page,
+            "source_excerpt": shorten(r.get("source_excerpt"), 300),
+        })
+
+    # Idempotence : un lot rejoué remplace ses propres lignes
+    (db.table("materials").delete().eq("document_id", document["id"]).eq("extraction_pass", 2)
+       .gte("source_page", first).lte("source_page", last).execute())
+    (db.table("rooms").delete().eq("document_id", document["id"])
+       .gte("source_page", first).lte("source_page", last).execute())
+    (db.table("anomalies").delete().eq("document_id", document["id"]).eq("pass_number", 2)
+       .gte("page_number", first).lte("page_number", last).execute())
+
+    db.insert_many("materials", materials)
+    db.insert_many("rooms", rooms)
+    ctx.log_anomaly(anomalies)
+
+    return {
+        "method": method,
+        "materials": len(materials),
+        "positives": sum(1 for m in materials if m["status"] == "AMIANTE"),
+        "negatives": sum(1 for m in materials if m["status"] == "NON_AMIANTE"),
+        "to_check": sum(1 for m in materials if m["status"] == "A_VERIFIER"),
+        "rooms": len(rooms),
+        "anomalies": len(anomalies),
+    }
