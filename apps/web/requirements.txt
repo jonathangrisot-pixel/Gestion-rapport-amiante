@@ -1,0 +1,4 @@
+# Dépendances de la fonction Vercel Python api/pipeline_tick.py (traitement des PDF).
+pymupdf>=1.26,<3
+supabase>=2.20,<3
+anthropic>=2.23,<3

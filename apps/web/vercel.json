@@ -1,0 +1,9 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "functions": {
+    "api/pipeline_tick.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{node_modules/**,.next/**,app/**,components/**,lib/**,public/**,**/*.ts,**/*.tsx,**/*.css,**/__pycache__/**}"
+    }
+  }
+}

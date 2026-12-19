@@ -15,14 +15,24 @@ chaque matériau, doublons tranchés explicitement, croquis + listing des pièce
 ```
 GitHub (monorepo)
 ├── apps/web      → Vercel : Next.js 16 (App Router) + React 19 + TypeScript + Tailwind 4
-├── apps/worker   → Worker Python (PyMuPDF, OCR Tesseract, Claude optionnel) : Docker, Railway, Render, Fly, VPS ou poste local
+│                   + fonction Python api/pipeline_tick.py et paquet worker/ (PyMuPDF, Claude optionnel)
+├── apps/worker   → Optionnel : image Docker du même worker en continu (avec OCR Tesseract)
 └── supabase      → Postgres (schéma, RLS, fonctions de file), Auth, Storage (pdfs, croquis, exports)
 ```
 
-**Pourquoi un worker séparé ?** Les fonctions Vercel sont limitées en durée. La lecture
-multi-passes de PDF de plusieurs centaines de pages ne tourne donc jamais dans une route Vercel :
-le navigateur envoie le PDF directement dans Supabase Storage, une fonction SQL crée le
-traitement (job → passes → lots de pages), et le worker réclame les lots un par un.
+**Traitement par lots, sans rien installer.** Les fonctions Vercel sont limitées en durée : la
+lecture d'un PDF de plusieurs centaines de pages n'est donc jamais faite d'un bloc. Le navigateur
+envoie le PDF directement dans Supabase Storage, une fonction SQL crée le traitement
+(job → passes → lots de pages), puis, **tant que l'application est ouverte**, le composant
+`PipelineDriver` appelle la fonction Python Vercel `/api/pipeline_tick`. Chaque appel vérifie la
+session de l'utilisateur, exécute des lots pendant ~150 s au plus (limite 300 s) et rend la main ;
+le navigateur relance tant qu'il reste du travail. Si l'onglet est fermé, le traitement reprend
+à la prochaine ouverture, là où il s'était arrêté (baux SQL).
+
+Sur Vercel, l'OCR Tesseract n'est pas disponible : les pages scannées sont signalées
+« À vérifier » (ou lues par Claude si `ANTHROPIC_API_KEY` est renseignée). Pour l'OCR, ou un
+traitement qui continue onglet fermé, lancez en plus le worker Docker (section 4) : il partage la
+même file, sans risque de double traitement.
 
 ### Pipeline par PDF
 
@@ -73,11 +83,12 @@ traitement passe « Lots en échec » avec les boutons **Relancer les pages en �
 │   │                 ExportPanel, TemplatesManager)
 │   └── lib/  (env, auth, http, labels, types, pipeline, storage, building,
 │              supabase/{client,server,admin,proxy}, export/{fields,anchors,html,data,xlsx,docx})
-└── apps/worker/
-    ├── Dockerfile  requirements.txt  .env.example
-    └── worker/
-        ├── main.py  config.py  db.py  context.py  errors.py  llm.py  pdf_utils.py  pdf_links.py  text_utils.py
-        └── handlers/ (__init__.py, prepare.py, extract.py, inventory.py, heuristics.py, audit.py)
+├── apps/web/api/pipeline_tick.py               # fonction Vercel Python : exécute des lots du pipeline
+├── apps/web/requirements.txt  vercel.json      # dépendances Python et durée max (300 s)
+├── apps/web/worker/                            # paquet Python partagé (Vercel + Docker)
+│   ├── main.py  config.py  db.py  context.py  errors.py  llm.py  pdf_utils.py  pdf_links.py  text_utils.py
+│   └── handlers/ (__init__.py, prepare.py, extract.py, inventory.py, heuristics.py, audit.py)
+└── apps/worker/  Dockerfile  requirements.txt  .env.example   # worker continu optionnel
 ```
 
 ---
@@ -135,26 +146,27 @@ Les rapports peuvent contenir des informations sensibles. L'application est priv
 3. Ajoutez les variables du tableau ci-dessus (*Settings › Environment Variables*), puis *Deploy*.
 4. Reportez l'URL obtenue dans Supabase (*Site URL*).
 
-## 4. Worker Python
+## 4. Worker Python continu (optionnel)
 
-Il doit tourner en permanence (ou pendant vos sessions de travail) ; il peut y en avoir plusieurs
+Par défaut, rien à installer : le traitement tourne sur Vercel tant que l'appli est ouverte
+(il faut seulement `SUPABASE_SERVICE_ROLE_KEY` dans les variables Vercel). Le worker continu
+ci-dessous ajoute l'OCR Tesseract et traite même onglet fermé. Il peut y en avoir plusieurs
 (chacun avec un `WORKER_ID` différent), la file SQL gère la concurrence (`FOR UPDATE SKIP LOCKED`).
 
 **Docker (Railway, Render « Background Worker », Fly.io, VPS…)**
 ```bash
-cd apps/worker
-cp .env.example .env      # renseigner les valeurs
-docker build -t amiante-worker .
-docker run --env-file .env --restart unless-stopped amiante-worker
+cp apps/worker/.env.example apps/worker/.env      # renseigner les valeurs
+docker build -f apps/worker/Dockerfile -t amiante-worker .   # depuis la racine du dépôt
+docker run --env-file apps/worker/.env --restart unless-stopped amiante-worker
 ```
 
 **Poste local (Windows / macOS / Linux)**
 ```bash
-cd apps/worker
+cd apps/web               # le paquet worker/ est ici
 python -m venv .venv
 # Windows : .venv\Scripts\activate    —   macOS/Linux : source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env      # renseigner les valeurs
+pip install -r ../worker/requirements.txt
+cp ../worker/.env.example .env            # renseigner les valeurs (fichier ignoré par git)
 python -m worker.main
 ```
 OCR local : installez Tesseract + la langue française (`tesseract-ocr-fra`), sinon les pages

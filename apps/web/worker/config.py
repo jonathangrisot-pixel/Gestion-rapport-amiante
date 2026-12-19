@@ -4,9 +4,12 @@ import os
 import socket
 from dataclasses import dataclass
 
-from dotenv import load_dotenv
-
-load_dotenv()
+try:  # python-dotenv n'est utile qu'en local (fichier .env) ; absent sur Vercel
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover
+    load_dotenv = None
+if load_dotenv is not None:
+    load_dotenv()
 
 
 def _bool(name: str, default: bool) -> bool:
