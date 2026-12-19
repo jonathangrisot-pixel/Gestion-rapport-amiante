@@ -1,5 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
+import { OcrDriver } from "@/components/OcrDriver";
 import { PipelineDriver } from "@/components/PipelineDriver";
 
 export function AppHeader({ email }: { email: string | undefined }) {
@@ -22,6 +23,7 @@ export function AppHeader({ email }: { email: string | undefined }) {
         </div>
         <div className="flex items-center gap-3 text-sm text-slate-500">
           <PipelineDriver />
+          <OcrDriver />
           <span>{email}</span>
           <form action="/auth/signout" method="post">
             <button className="btn-ghost" type="submit">

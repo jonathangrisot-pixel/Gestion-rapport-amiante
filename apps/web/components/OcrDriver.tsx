@@ -1,0 +1,245 @@
+"use client";
+
+import { useEffect, useState } from "react";
+import { getBrowserSupabase } from "@/lib/supabase/client";
+import { BUCKETS, PIPELINE_PASSES, pipelineBatchSize } from "@/lib/pipeline";
+
+/**
+ * OCR gratuit des pages scannées, exécuté dans le navigateur (Tesseract.js).
+ *
+ * Le PDF est téléchargé depuis le bucket privé et lu sur le poste de l'utilisateur : aucune page
+ * n'est envoyée à un service tiers (seuls le moteur et le dictionnaire français sont téléchargés).
+ * Le texte lu est enregistré dans `page_ocr`, puis l'analyse du document est relancée pour l'intégrer,
+ * sauf si des lignes ont été corrigées à la main depuis le dernier traitement (elles seraient perdues).
+ */
+
+const IDLE_CHECK_MS = 15_000;
+const RETRY_AFTER_ERROR_MS = 60_000;
+const RENDER_SCALE = 2.5; // ≈ 180 dpi : bon compromis lisibilité / temps de calcul
+const MAX_CANVAS_SIDE = 3500;
+const MIN_USEFUL_CONFIDENCE = 40; // mêmes seuils que la passe 1 (worker/handlers/extract.py)
+const MIN_USEFUL_CHARS = 30;
+const ACTIVE_JOB_STATUSES = ["queued", "running", "needs_attention"];
+
+type PendingPage = { document_id: string; building_id: string; page_number: number };
+type Status =
+  | { kind: "idle" }
+  | { kind: "working"; file: string; done: number; total: number }
+  | { kind: "notice"; text: string }
+  | { kind: "error"; text: string };
+
+type TesseractWorker = Awaited<ReturnType<typeof import("tesseract.js")["createWorker"]>>;
+
+let ocrWorker: Promise<TesseractWorker> | null = null;
+
+function getOcrWorker(): Promise<TesseractWorker> {
+  if (!ocrWorker) {
+    ocrWorker = import("tesseract.js").then(({ createWorker }) => createWorker("fra"));
+    ocrWorker.catch(() => {
+      ocrWorker = null;
+    });
+  }
+  return ocrWorker;
+}
+
+async function loadPdfJs() {
+  const pdfjs = await import("pdfjs-dist");
+  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
+    pdfjs.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
+  }
+  return pdfjs;
+}
+
+/** Pages scannées non lues, sans lecture OCR enregistrée, de documents dont le traitement est terminé. */
+async function findPendingDocument(): Promise<{ documentId: string; pages: PendingPage[] } | null> {
+  const supabase = getBrowserSupabase();
+  const { data: candidates, error } = await supabase
+    .from("document_pages")
+    .select("document_id, building_id, page_number")
+    .eq("needs_vision", true)
+    .is("vision_text", null)
+    .is("ocr_text", null)
+    .order("document_id")
+    .order("page_number")
+    .limit(1000);
+  if (error) throw new Error(error.message);
+  if (!candidates || candidates.length === 0) return null;
+
+  const byDoc = new Map<string, PendingPage[]>();
+  for (const p of candidates as PendingPage[]) {
+    const list = byDoc.get(p.document_id) ?? [];
+    list.push(p);
+    byDoc.set(p.document_id, list);
+  }
+  const docIds = [...byDoc.keys()];
+
+  const [done, active] = await Promise.all([
+    supabase.from("page_ocr").select("document_id, page_number").in("document_id", docIds),
+    supabase.from("jobs").select("document_id").in("document_id", docIds).in("status", ACTIVE_JOB_STATUSES),
+  ]);
+  if (done.error) throw new Error(done.error.message);
+  if (active.error) throw new Error(active.error.message);
+  const alreadyRead = new Set((done.data ?? []).map((r) => `${r.document_id}:${r.page_number}`));
+  const busy = new Set((active.data ?? []).map((r) => r.document_id as string));
+
+  for (const [documentId, pages] of byDoc) {
+    if (busy.has(documentId)) continue;
+    const todo = pages.filter((p) => !alreadyRead.has(`${p.document_id}:${p.page_number}`));
+    if (todo.length > 0) return { documentId, pages: todo };
+  }
+  return null;
+}
+
+/** Relance l'analyse si aucune ligne n'a été corrigée à la main depuis la fin du dernier traitement. */
+async function reanalyse(documentId: string, fileName: string): Promise<string | null> {
+  const supabase = getBrowserSupabase();
+  const { data: lastJob } = await supabase
+    .from("jobs")
+    .select("finished_at")
+    .eq("document_id", documentId)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (lastJob?.finished_at) {
+    const { count } = await supabase
+      .from("materials")
+      .select("id", { head: true, count: "exact" })
+      .eq("document_id", documentId)
+      .gt("updated_at", lastJob.finished_at);
+    if ((count ?? 0) > 0) {
+      return `Pages scannées de « ${fileName} » lues : cliquez sur « Relancer l'analyse complète » pour intégrer le texte (des lignes ont été corrigées à la main, je ne relance pas automatiquement).`;
+    }
+  }
+  const { error } = await supabase.rpc("enqueue_document_pipeline", {
+    p_document_id: documentId,
+    p_passes: [...PIPELINE_PASSES],
+    p_batch_size: pipelineBatchSize(),
+  });
+  if (error) {
+    return `Pages scannées de « ${fileName} » lues, mais la relance de l'analyse a échoué : ${error.message}`;
+  }
+  return null;
+}
+
+export function OcrDriver() {
+  const [status, setStatus] = useState<Status>({ kind: "idle" });
+
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const schedule = (ms: number) => {
+      if (!stopped) timer = setTimeout(() => void run(), ms);
+    };
+
+    async function processDocument(documentId: string, pages: PendingPage[]) {
+      const supabase = getBrowserSupabase();
+      const { data: doc, error } = await supabase
+        .from("documents")
+        .select("id, building_id, file_name, storage_path")
+        .eq("id", documentId)
+        .single();
+      if (error || !doc) throw new Error(error?.message ?? "Document introuvable");
+
+      setStatus({ kind: "working", file: doc.file_name, done: 0, total: pages.length });
+      const { data: blob, error: dlError } = await supabase.storage.from(BUCKETS.pdfs).download(doc.storage_path);
+      if (dlError || !blob) throw new Error(`Téléchargement du PDF impossible : ${dlError?.message ?? "fichier vide"}`);
+
+      const pdfjs = await loadPdfJs();
+      const loadingTask = pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) });
+      const pdf = await loadingTask.promise;
+      const worker = await getOcrWorker();
+      let useful = 0;
+      try {
+        for (let i = 0; i < pages.length; i++) {
+          if (stopped) return;
+          const { page_number } = pages[i];
+          let text = "";
+          let confidence = 0;
+          if (page_number <= pdf.numPages) {
+            const page = await pdf.getPage(page_number);
+            const base = page.getViewport({ scale: 1 });
+            const scale = Math.min(RENDER_SCALE, MAX_CANVAS_SIDE / Math.max(base.width, base.height));
+            const viewport = page.getViewport({ scale });
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.floor(viewport.width);
+            canvas.height = Math.floor(viewport.height);
+            await page.render({ canvas, viewport }).promise;
+            const result = await worker.recognize(canvas);
+            text = (result.data.text ?? "").trim();
+            confidence = Math.max(0, Math.min(100, result.data.confidence ?? 0));
+            page.cleanup();
+            canvas.width = 0;
+            canvas.height = 0;
+          }
+          const { error: saveError } = await supabase.from("page_ocr").upsert(
+            {
+              document_id: doc.id,
+              building_id: doc.building_id,
+              page_number,
+              text,
+              confidence: Math.round(confidence * 100) / 100,
+              engine: "tesseract.js",
+            },
+            { onConflict: "document_id,page_number" },
+          );
+          if (saveError) throw new Error(`Enregistrement OCR impossible : ${saveError.message}`);
+          if (text.length >= MIN_USEFUL_CHARS && confidence >= MIN_USEFUL_CONFIDENCE) useful += 1;
+          setStatus({ kind: "working", file: doc.file_name, done: i + 1, total: pages.length });
+        }
+      } finally {
+        await loadingTask.destroy();
+      }
+
+      if (useful === 0) {
+        setStatus({
+          kind: "notice",
+          text: `Pages scannées de « ${doc.file_name} » : aucun texte lisible par l'OCR, contrôle visuel nécessaire.`,
+        });
+        return;
+      }
+      const notice = await reanalyse(doc.id, doc.file_name);
+      setStatus(notice ? { kind: "notice", text: notice } : { kind: "idle" });
+    }
+
+    async function run() {
+      if (stopped) return;
+      try {
+        // Un seul onglet lit à la fois ; les autres attendent leur tour
+        const ran = await navigator.locks.request("amiante-ocr", { ifAvailable: true }, async (lock) => {
+          if (!lock) return false;
+          const next = await findPendingDocument();
+          if (!next) return false;
+          await processDocument(next.documentId, next.pages);
+          return true;
+        });
+        schedule(ran ? 0 : IDLE_CHECK_MS);
+      } catch (err) {
+        setStatus({ kind: "error", text: err instanceof Error ? err.message : "Erreur OCR" });
+        schedule(RETRY_AFTER_ERROR_MS);
+      }
+    }
+
+    schedule(2_000);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, []);
+
+  if (status.kind === "idle") return null;
+  if (status.kind === "working") {
+    return (
+      <span className="rounded bg-brand-50 px-2 py-0.5 text-xs text-brand-700" title={status.file}>
+        Lecture des pages scannées : {status.done}/{status.total}… gardez l&apos;appli ouverte
+      </span>
+    );
+  }
+  return (
+    <span
+      className={`max-w-md truncate rounded px-2 py-0.5 text-xs ${status.kind === "error" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}
+      title={status.text}
+    >
+      {status.kind === "error" ? `OCR en pause : ${status.text}` : status.text}
+    </span>
+  );
+}

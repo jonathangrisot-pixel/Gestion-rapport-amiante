@@ -128,6 +128,16 @@ traitement passe « Lots en échec » avec les boutons **Relancer les pages en �
 | `OCR_ENABLED`, `OCR_LANGUAGE`, `OCR_MIN_NATIVE_CHARS` | worker | OCR Tesseract des pages scannées |
 | `ANTHROPIC_API_KEY`, `CLAUDE_MODEL`, `CLAUDE_EFFORT` | worker (optionnel) | lecture vision + recensement assisté (`claude-opus-5-5` par défaut) |
 
+## Lecture gratuite des pages scannées (OCR)
+
+Les pages scannées (bulletins d'analyse, tableaux photocopiés) sont lues **dans le navigateur** avec
+Tesseract.js, sans service payant : le PDF est téléchargé depuis le bucket privé et lu sur le poste,
+aucune page n'est envoyée à un tiers (seuls le moteur OCR et le dictionnaire français sont téléchargés
+depuis cdn.jsdelivr.net). Le texte est rangé dans la table `page_ocr`, puis l'analyse du document est
+relancée automatiquement pour l'intégrer, sauf si des lignes ont été corrigées à la main entre-temps
+(un bandeau invite alors à cliquer sur « Relancer l'analyse complète »). Les valeurs tirées d'une page
+OCR sont marquées « à vérifier » et les références non retrouvées ne déclenchent qu'une alerte simple.
+
 ## Confidentialité des PDF
 
 Les rapports peuvent contenir des informations sensibles. L'application est privée par construction :

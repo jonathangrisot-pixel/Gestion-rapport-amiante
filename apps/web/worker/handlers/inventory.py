@@ -202,7 +202,7 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
 
     page_rows = (
         db.table("document_pages")
-        .select("page_number, native_text, ocr_text, vision_text, is_lab_page, has_table, image_count")
+        .select("page_number, native_text, ocr_text, vision_text, text_source, is_lab_page, has_table, image_count")
         .eq("document_id", document["id"])
         .gte("page_number", first)
         .lte("page_number", last + 1)
@@ -213,6 +213,7 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     )
     texts = {r["page_number"]: _page_text(r) for r in page_rows}
     lab_pages = {r["page_number"] for r in page_rows if r["is_lab_page"]}
+    ocr_pages = {r["page_number"] for r in page_rows if r.get("text_source") == "ocr"}
     image_counts = {r["page_number"]: r.get("image_count") or 0 for r in page_rows}
     batch_pages = [(n, texts.get(n, "")) for n in range(first, last + 1)]
     context_pages = [(n, t) for n, t in texts.items() if n > last]
@@ -264,6 +265,19 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     materials = [
         m for m in (validate_material(r, texts, batch_text, document, task, anomalies) for r in raw_materials) if m
     ]
+    for m in materials:
+        if m.get("source_page") in ocr_pages:
+            # Ligne lue sur une page scannée (OCR) : toutes les valeurs restent à confirmer
+            uncertain = list(m.get("uncertain_fields") or [])
+            for field in ("status", "material", "sample_ref"):
+                if field not in uncertain:
+                    uncertain.append(field)
+            m["uncertain_fields"] = uncertain
+            if m.get("confidence") is not None:
+                m["confidence"] = min(float(m["confidence"]), 0.5)
+            anomalies.append(_anomaly(document, task, m["source_page"], "champ_non_precise", "warning",
+                                      "Ligne lue sur une page scannée (OCR) : vérifier chaque valeur sur le PDF",
+                                      m.get("source_excerpt")))
     rooms = []
     for r in raw_rooms:
         page = r.get("source_page")

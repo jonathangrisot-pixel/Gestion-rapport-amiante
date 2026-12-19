@@ -161,6 +161,7 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
     if not lab_pages:
         return 0
     lab_text = {p["page_number"]: _page_text(p) for p in lab_pages}
+    ocr_pages = {p["page_number"] for p in lab_pages if p.get("text_source") == "ocr"}
     known = {norm_ref(m["sample_ref"]) for m in materials if m.get("sample_ref")}
     for m in materials:  # n° d'analyse (« 12 » ou « 12, 13 ») : connus aussi
         for part in re.split(r"[,;\s]+", m.get("lab_ref") or ""):
@@ -185,15 +186,21 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
                         status = detect_status(line)
                         if status != "A_VERIFIER":
                             uncertain = [f for f in (m.get("uncertain_fields") or []) if f != "status"]
+                            from_ocr = n in ocr_pages
+                            if from_ocr:
+                                # Lecture OCR : valeur reprise mais signalée comme incertaine
+                                uncertain.append("status")
                             ctx.db.table("materials").update({
                                 "status": status,
                                 "conclusion_mode": "ANALYSE",
                                 "lab_ref": m.get("lab_ref"),
-                                "justification": f"Statut repris de la page laboratoire {n}",
+                                "justification": f"Statut repris de la page laboratoire {n}"
+                                + (" (page scannée lue par OCR : à vérifier)" if from_ocr else ""),
                                 "uncertain_fields": uncertain,
                             }).eq("id", m["id"]).execute()
-                            audit.add("champ_non_precise", "info",
-                                      f"Statut de « {ref} » complété depuis la page laboratoire {n} : {status}",
+                            audit.add("champ_non_precise", "warning" if from_ocr else "info",
+                                      f"Statut de « {ref} » complété depuis la page laboratoire {n} : {status}"
+                                      + (" (lu par OCR, à vérifier sur le PDF)" if from_ocr else ""),
                                       n, line, m["id"])
                             completed += 1
                             break
@@ -207,9 +214,15 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
         for ref in sorted(set(find_sample_refs(result_lines))):
             if norm_ref(ref) not in known and len(norm_ref(ref)) >= 2:
                 line = next((l for l in t.splitlines() if ref in l), "")
-                audit.add("prelevement_non_recense", "critical",
-                          f"Référence « {ref} » présente en page laboratoire mais absente du recensement : à reprendre",
-                          n, line)
+                if n in ocr_pages:
+                    # Le texte OCR peut déformer une référence : alerte non bloquante
+                    audit.add("prelevement_non_recense", "warning",
+                              f"Référence « {ref} » lue par OCR en page laboratoire mais absente du recensement : "
+                              "vérifier sur le PDF (erreur de lecture possible)", n, line)
+                else:
+                    audit.add("prelevement_non_recense", "critical",
+                              f"Référence « {ref} » présente en page laboratoire mais absente du recensement : à reprendre",
+                              n, line)
     return completed
 
 
@@ -373,7 +386,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
 
     _fill_from_document(ctx, document)
     pages = sorted(
-        db.select("document_pages", "page_number, native_text, ocr_text, vision_text, has_table, is_lab_page, is_sketch_candidate, needs_vision",
+        db.select("document_pages", "page_number, native_text, ocr_text, vision_text, text_source, has_table, is_lab_page, is_sketch_candidate, needs_vision",
                   document_id=document["id"]),
         key=lambda p: p["page_number"],
     )
@@ -395,7 +408,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
         audit.add("pages_scannees_non_lues", "critical",
                   f"{len(unread)} page(s) scannée(s) dont le contenu n'a pas pu être lu ({_ranges(unread)}) : "
                   "bulletins d'analyse ou tableaux éventuels à contrôler visuellement "
-                  "(lecture possible avec l'OCR du worker continu ou la lecture IA)", unread[0])
+                  "(l'OCR du navigateur les lit tant que l'appli reste ouverte)", unread[0])
 
     ctx.keepalive()
     _check_pages(audit, pages, materials)
