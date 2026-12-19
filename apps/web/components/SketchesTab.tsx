@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { NON_PRECISE, REPORT_TYPE_LABELS, display, formatDate } from "@/lib/labels";
+import { NON_PRECISE, REPORT_TYPE_LABELS, display, formatDate, roomKey } from "@/lib/labels";
 import { BUCKETS } from "@/lib/pipeline";
 import { getBrowserSupabase } from "@/lib/supabase/client";
 import type { DocumentRow, Room, Sketch } from "@/lib/types";
@@ -46,7 +46,18 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
   const visibleSketches = useMemo(() => sketches.filter((s) => !docFilter || s.document_id === docFilter)
     .sort((a, b) => (docs.get(a.document_id)?.report_date ?? "9999").localeCompare(docs.get(b.document_id)?.report_date ?? "9999") || a.page_number - b.page_number),
   [sketches, docFilter, docs]);
-  const visibleRooms = useMemo(() => rooms.filter((r) => !docFilter || r.document_id === docFilter), [rooms, docFilter]);
+  // Sans filtre, une même pièce citée par plusieurs rapports n'apparaît qu'une fois (« Salle M06 » = « SALLE M6 »).
+  const visibleRooms = useMemo(() => {
+    if (docFilter) return rooms.filter((r) => r.document_id === docFilter).map((r) => ({ room: r, others: 0 }));
+    const byKey = new Map<string, { room: Room; others: number }>();
+    for (const r of rooms) {
+      const key = roomKey(r.name);
+      const seen = byKey.get(key);
+      if (seen) seen.others += 1;
+      else byKey.set(key, { room: r, others: 0 });
+    }
+    return [...byKey.values()];
+  }, [rooms, docFilter]);
 
   async function saveCaption(s: Sketch, caption: string) {
     const value = caption.trim() || null;
@@ -141,12 +152,12 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
           <table className="table-base">
             <thead><tr><th>Pièce / local</th><th>Niveau</th><th>Repère</th><th>Rapport</th><th>Page</th><th>Extrait</th><th></th></tr></thead>
             <tbody>
-              {visibleRooms.map((r) => (
+              {visibleRooms.map(({ room: r, others }) => (
                 <tr key={r.id}>
                   <td><input className="input" defaultValue={r.name} disabled={readOnly} onBlur={(e) => e.target.value.trim() && e.target.value.trim() !== r.name && void updateRoom(r, { name: e.target.value.trim() })} /></td>
                   <td><input className="input" defaultValue={r.level ?? ""} placeholder={NON_PRECISE} disabled={readOnly} onBlur={(e) => (e.target.value.trim() || null) !== r.level && void updateRoom(r, { level: e.target.value.trim() || null })} /></td>
                   <td><input className="input" defaultValue={r.marker ?? ""} placeholder={NON_PRECISE} disabled={readOnly} onBlur={(e) => (e.target.value.trim() || null) !== r.marker && void updateRoom(r, { marker: e.target.value.trim() || null })} /></td>
-                  <td className="text-xs">{docLabel(r.document_id)}</td>
+                  <td className="text-xs">{docLabel(r.document_id)}{others > 0 && <span className="block text-slate-500">aussi citée dans {others} autre{others > 1 ? "s" : ""} ligne{others > 1 ? "s" : ""}</span>}</td>
                   <td>{r.source_page ?? "—"}</td>
                   <td className="max-w-sm text-xs italic text-slate-500">{r.source_excerpt}</td>
                   <td>{!readOnly && <button className="btn-ghost text-xs text-red-700" type="button" onClick={() => void deleteRoom(r)}>Retirer</button>}</td>

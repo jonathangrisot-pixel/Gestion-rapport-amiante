@@ -93,6 +93,8 @@ export const ANOMALY_CATEGORY_LABELS: Record<string, string> = {
   contradiction_bulletin: "Contradiction tableau / bulletin d'analyse",
   bulletin_sans_ligne: "Bulletin d'analyse sans ligne dans le tableau",
   reprise_dta: "Lignes du DTA reprises de repérages antérieurs",
+  croquis_doublon: "Croquis déjà repris dans un autre rapport",
+  pieces_croquis: "Pièces lues sur les croquis",
 };
 
 export function display(value: string | null | undefined): string {
@@ -108,4 +110,10 @@ export function formatDate(value: string | null | undefined): string {
 export function formatDateTime(value: string | null | undefined): string {
   if (!value) return "—";
   return new Date(value).toLocaleString("fr-FR", { dateStyle: "short", timeStyle: "short" });
+}
+
+/** Clé de dédoublonnage d'une pièce, identique au worker : « Salle M06 » = « SALLE M6 ». */
+export function roomKey(name: string | null | undefined): string {
+  const n = (name ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  return n.split(/[^a-z0-9]+/).filter(Boolean).map((w) => w.replace(/^([a-z]{1,2})0+(\d)/, "$1$2")).join(" ");
 }

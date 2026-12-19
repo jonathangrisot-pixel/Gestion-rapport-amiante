@@ -1,6 +1,7 @@
 """Ouverture et analyse de pages PDF avec PyMuPDF."""
 from __future__ import annotations
 
+import re
 import logging
 from dataclasses import dataclass, field
 
@@ -40,6 +41,10 @@ class PageAnalysis:
     @property
     def best_text(self) -> str:
         return self.vision_text or self.ocr_text or self.native_text or ""
+
+
+TABLE_HEADER_HINT = re.compile(r"mat[ée]riau\s+ou\b|localisation[\s\S]{0,120}?pr[ée]cise", re.IGNORECASE)
+TABLE_SKETCH_MENTION = re.compile(r"\(?\s*cf\.?\s*plan\s*,?\s*croquis\s*ou\s*photos\s*\)?", re.IGNORECASE)
 
 
 def analyse_page(
@@ -98,10 +103,15 @@ def analyse_page(
     text = result.best_text
     lab_hits = lab_score(text)
     result.is_lab_page = lab_hits >= 2
+    # Un tableau dont l'en-tête cite « (cf plan, croquis ou photos) » n'est pas un croquis
+    table_page = result.has_table and len(text) > 600
+    sketch_words = bool(SKETCH_KEYWORDS.search(TABLE_SKETCH_MENTION.sub(" ", text))) and not TABLE_HEADER_HINT.search(text)
     result.is_sketch_candidate = bool(
-        (SKETCH_KEYWORDS.search(text) and (result.drawing_count > 80 or large_image))
-        or (result.drawing_count > 400 and len(text) < 1500)
+        (sketch_words and (result.drawing_count > 80 or large_image) and not table_page)
+        or (result.drawing_count > 400 and len(text) < 1500 and not table_page)
         or (large_image and len(text) < 300 and not scanned_image)
+        # plan scanné découpé en nombreuses vignettes (« Plan de localisation 2 »)
+        or (sketch_words and result.image_count >= 20 and len(text) < 600)
     )
     scanned = result.text_source != "native"
     result.needs_vision = bool(
@@ -119,3 +129,43 @@ def analyse_page(
 def render_png(page: pymupdf.Page, dpi: int = 150) -> tuple[bytes, int, int]:
     pix = page.get_pixmap(dpi=dpi, alpha=False)
     return pix.tobytes("png"), pix.width, pix.height
+
+
+def image_hash(page: pymupdf.Page) -> str:
+    """Empreinte visuelle (dHash 256 bits) de la zone dessinée d'une page (images du plan, sans l'en-tête).
+
+    Deux scans du même plan donnent des empreintes proches ; deux plans différents mis en page de la même
+    façon restent éloignés, car seule la zone du plan est comparée.
+    """
+    clip = pymupdf.Rect()
+    try:
+        for info in page.get_image_info():
+            clip |= pymupdf.Rect(info.get("bbox", (0, 0, 0, 0)))
+    except Exception:  # noqa: BLE001 - empreinte de la page entière en repli
+        clip = pymupdf.Rect()
+    clip &= page.rect
+    if clip.is_empty or abs(clip) < 0.1 * abs(page.rect):
+        clip = page.rect
+    cols, rows = 17, 16
+    scale = 160 / max(clip.width, 1)
+    pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), clip=clip, colorspace=pymupdf.csGRAY, alpha=False)
+    w, h, data = pix.width, pix.height, pix.samples
+    cells = []
+    for r in range(rows):
+        y0, y1 = r * h // rows, max((r + 1) * h // rows, r * h // rows + 1)
+        for c in range(cols):
+            x0, x1 = c * w // cols, max((c + 1) * w // cols, c * w // cols + 1)
+            total = sum(data[y * w + x] for y in range(y0, y1) for x in range(x0, x1))
+            cells.append(total / ((y1 - y0) * (x1 - x0)))
+    bits = 0
+    for r in range(rows):
+        for c in range(cols - 1):
+            bits = (bits << 1) | int(cells[r * cols + c] > cells[r * cols + c + 1])
+    return f"{bits:064x}"
+
+
+SAME_SKETCH_MAX_DISTANCE = 40  # sur 256 bits (deux plans différents : > 70)
+
+
+def hash_distance(a: str, b: str) -> int:
+    return bin(int(a, 16) ^ int(b, 16)).count("1")

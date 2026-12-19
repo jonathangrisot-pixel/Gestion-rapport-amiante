@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { JobProgress } from "@/components/JobProgress";
+import { downloadBulletins } from "@/lib/bulletinsExport";
 import {
   DOCUMENT_STATUS_LABELS,
   NON_PRECISE,
@@ -332,6 +333,23 @@ export function DocumentsPanel({
                         }}
                       >
                         {doc.duplicate_of && !bundle ? "Traiter quand même" : bundle ? "Relancer l'analyse complète" : "Lancer le traitement"}
+                      </button>
+                    )}
+                    {doc.status === "processed" && (
+                      <button
+                        className="btn-secondary"
+                        type="button"
+                        title="PDF ne contenant que les bulletins d'analyse du laboratoire de ce rapport"
+                        onClick={() => {
+                          setError(null);
+                          downloadBulletins(doc)
+                            .then((count) => {
+                              if (count === 0) setError(`Aucun bulletin d'analyse reconnu dans « ${doc.file_name} ».`);
+                            })
+                            .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+                        }}
+                      >
+                        Bulletins d&apos;analyse (PDF)
                       </button>
                     )}
                     {!readOnly && (

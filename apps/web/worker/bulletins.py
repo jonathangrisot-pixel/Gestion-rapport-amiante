@@ -101,8 +101,11 @@ def _tokens(value: str | None) -> set[str]:
     for w in words:
         if not w or w in _STOP:
             continue
-        # « M06 » = « M6 », « E09 » = « E9 »
+        # « M06 » = « M6 », « E09 » = « E9 » ; « façades » = « façade »
+        w = re.sub(r"^([a-z]{1,2})o(\d)", r"\g<1>0\2", w)  # OCR : « MO5 » pour « M05 »
         w = re.sub(r"^([a-z]{1,2})0+(\d)", r"\1\2", w)
+        if len(w) > 4 and w.endswith("s") and not w[-2].isdigit():
+            w = w[:-1]
         out.add(w)
     return out
 
@@ -135,6 +138,15 @@ def match_score(bulletin: Bulletin, material: dict) -> float:
     if not location:
         return 0.0
     return len(location & material_words) / len(location | room)
+
+
+def location_score(bulletin: Bulletin, material: dict) -> float:
+    """Part des mots de localisation du bulletin retrouvés dans la ligne, nature ignorée (0..1)."""
+    location = _tokens(bulletin.location)
+    if not location:
+        return 0.0
+    words = _tokens(" ".join(str(material.get(k) or "") for k in ("room", "location", "material", "source_excerpt")))
+    return len(location & words) / len(location)
 
 
 FUZZY_MIN_SCORE = 0.66

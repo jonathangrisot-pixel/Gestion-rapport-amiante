@@ -17,10 +17,10 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
-from ..bulletins import match_bulletins, parse_bulletin
+from ..bulletins import Bulletin, location_score, match_bulletins, parse_bulletin
 from .heuristics import PROSE
 from ..context import WorkerContext
-from ..pdf_utils import open_pdf, render_png
+from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
     SKETCH_KEYWORDS,
@@ -226,6 +226,9 @@ def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
 def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]],
                      materials: list[dict[str, Any]]) -> tuple[set[str], set[int]]:
     """Recoupe chaque ligne avec son bulletin d'analyse. Retourne (lignes rattachées, pages bulletin)."""
+    # Un audit rejoué remplace les lignes qu'il avait créées depuis les bulletins
+    ctx.db.table("materials").delete().eq("document_id", audit.document["id"]).eq("extraction_pass", 3).execute()
+    materials = [m for m in materials if m.get("extraction_pass") != 3]
     bulletins = []
     for p in pages:
         b = parse_bulletin(p["page_number"], _page_text(p))
@@ -298,15 +301,63 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
         ctx.db.table("materials").update(update).eq("id", material_id).execute()
 
     matched_pages = {b.page for b, _ in matches.values()}
+    created: list[dict[str, Any]] = []
     for b in bulletins:
         if b.page in matched_pages:
             continue
         positive = b.status == "AMIANTE"
+        # Une ligne de la même pièce existe déjà (nature écrite autrement) : on signale, on ne double pas
+        near = max((location_score(b, m) for m in materials), default=0.0)
+        if audit.document.get("report_type") != "DTA" and b.sample_id and near < BULLETIN_NEAR_SCORE:
+            # Bulletin prioritaire : l'échantillon analysé devient une ligne, avec les valeurs du bulletin
+            created.append(_material_from_bulletin(audit.document, b))
+            continue
+        reason = ("une ligne du tableau lui ressemble sans correspondre exactement" if near >= BULLETIN_NEAR_SCORE
+                  else "bulletin sans n° d'échantillon lisible" if not b.sample_id
+                  else "bulletin repris dans un DTA (repérage antérieur)")
         audit.add("bulletin_sans_ligne", "critical" if positive else "warning",
-                  f"Bulletin d'analyse page {b.page} ({b.label} : {b.status}) sans ligne correspondante dans le tableau"
+                  f"Bulletin d'analyse page {b.page} ({b.label} : {b.status}) non rattaché : {reason}"
                   + (" : matériau amianté à reprendre" if positive else " : vérifier qu'il ne manque pas une ligne"),
                   b.page, b.label)
+    if created:
+        ctx.db.insert_many("materials", created)
+        audit.add("bulletin_sans_ligne", "info",
+                  f"{len(created)} matériau(x) absent(s) du tableau créé(s) à partir de leur bulletin d'analyse "
+                  f"(pages {', '.join(str(m['source_page']) for m in created)})")
     return set(matches), {b.page for b in bulletins}
+
+
+# En dessous de ce score, aucune ligne du tableau ne ressemble au bulletin : il manque une ligne
+BULLETIN_NEAR_SCORE = 0.75
+_LEVEL_PREFIX = re.compile(r"^(rez[-\s]de[-\s]chauss[ée]e|r\+?\d+|\d+(?:er|e|ème)?\s*[ée]tage|sous[-\s]sol|niveau\s*\S+)\s*[-–:]\s*",
+                           re.IGNORECASE)
+
+
+def _material_from_bulletin(document: dict[str, Any], b: Bulletin) -> dict[str, Any]:
+    level = _LEVEL_PREFIX.match(b.location or "")
+    room = (b.location[level.end():] if level else b.location) or None
+    return {
+        "building_id": document["building_id"],
+        "document_id": document["id"],
+        "material": b.nature or "À vérifier / Non précisé",
+        "location": b.location or None,
+        "room": room,
+        "sample_ref": b.sample_id,
+        "lab_ref": b.sample_id,
+        "fiber_type": b.fiber_type,
+        "status": b.status,
+        "conclusion_mode": "ANALYSE",
+        "justification": f"Matériau repris du bulletin d'analyse page {b.page} (absent du tableau du rapport)",
+        "justification_ref": f"Bulletin d'analyse p. {b.page}",
+        "dossier_number": document.get("dossier_number"),
+        "report_date": document.get("report_date"),
+        "report_type": document.get("report_type") or "A_VERIFIER",
+        "source_page": b.page,
+        "source_excerpt": shorten(f"{b.label} | Résultat : {', '.join(b.results)}", 300),
+        "extraction_pass": 3,
+        "confidence": 0.9,
+        "uncertain_fields": [] if b.location and b.nature else ["room" if not b.location else "material"],
+    }
 
 
 def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]],
@@ -510,18 +561,56 @@ def _find_duplicates(ctx: WorkerContext, document: dict[str, Any]) -> int:
     return len(rows)
 
 
-def _extract_sketches(ctx: WorkerContext, document: dict[str, Any], pages: list[dict[str, Any]]) -> int:
+# Étiquette de pièce écrite sur un croquis vectoriel (« Salle M19 », « Local ATSEM M13 »…)
+SKETCH_ROOM_LABEL = re.compile(
+    r"^(?:salles?|bureau|local|locaux|sanitaires?|wc|circulation|couloir|hall|cuisine|restaurant|vestiaires?|"
+    r"r[ée]serve|placard|chaufferie|atelier|d[ée]gagement|escalier|logement|chambre|pr[ée]au|entr[ée]e|lingerie|"
+    r"biblioth[èe]que|dortoir|infirmerie|accueil|office|archives?|garage|cave|grenier|combles?|s[ée]jour|"
+    r"buanderie|cellier|toilettes|douches?|laverie|plonge|r[ée]fectoire|cantine|classe|gymnase|tisanerie)\b.{0,40}$",
+    re.IGNORECASE,
+)
+_SKETCH_HEADER = re.compile(r"contrat|rap\.?\s*n|^date\s*:|^page\s*:|m\.cdam|plan\s+de|croquis|localisation|l[ée]gende",
+                            re.IGNORECASE)
+
+
+def _sketch_room_labels(text: str) -> list[str]:
+    labels = []
+    for line in (text or "").splitlines():
+        line = re.sub(r"\s{2,}", " ", line).strip(" .:-")
+        if not line or _SKETCH_HEADER.search(line):
+            continue
+        if SKETCH_ROOM_LABEL.match(line) and plausible_room(line):
+            labels.append(line)
+    return labels
+
+
+def _extract_sketches(audit: Audit, ctx: WorkerContext, document: dict[str, Any], pages: list[dict[str, Any]]) -> int:
     candidates = [p for p in pages if p["is_sketch_candidate"]]
     if not candidates:
         return 0
+    # Croquis déjà connus dans les autres rapports du bâtiment (un même plan est souvent repris)
+    known = [
+        s for s in ctx.db.select("sketches", "document_id, page_number, image_hash", building_id=document["building_id"])
+        if s.get("image_hash") and s["document_id"] != document["id"]
+    ]
     pdf = open_pdf(ctx.db.cached_pdf(document))
     rows: list[dict[str, Any]] = []
     uploaded: list[str] = []
+    sketch_rooms: list[dict[str, Any]] = []
     try:
         for p in candidates:
             ctx.keepalive()
             n = p["page_number"]
-            png, width, height = render_png(pdf[n - 1], dpi=110)
+            page = pdf[n - 1]
+            fingerprint = image_hash(page)
+            twin = next((k for k in known if hash_distance(k["image_hash"], fingerprint) <= SAME_SKETCH_MAX_DISTANCE), None)
+            if twin is not None:
+                audit.add("croquis_doublon", "info",
+                          f"Croquis page {n} identique à un croquis déjà repris (page {twin['page_number']} d'un autre "
+                          "rapport du bâtiment) : non repris une seconde fois", n)
+                continue
+            known.append({"document_id": document["id"], "page_number": n, "image_hash": fingerprint})
+            png, width, height = render_png(page, dpi=110)
             path = f"{document['building_id']}/{document['id']}/p{n:04d}.png"
             ctx.db.upload("croquis", path, png, "image/png")
             uploaded.append(path)
@@ -535,7 +624,10 @@ def _extract_sketches(ctx: WorkerContext, document: dict[str, Any], pages: list[
                 "caption": shorten(caption_line, 200),
                 "width": width,
                 "height": height,
+                "image_hash": fingerprint,
             })
+            for label in _sketch_room_labels(page.get_text("text") or ""):
+                sketch_rooms.append({"name": label, "source_page": n, "source_excerpt": f"Étiquette du croquis page {n}"})
     finally:
         pdf.close()
     try:
@@ -544,7 +636,29 @@ def _extract_sketches(ctx: WorkerContext, document: dict[str, Any], pages: list[
         # Bâtiment supprimé pendant le traitement : ne pas laisser d'objets orphelins
         ctx.db.remove("croquis", uploaded)
         raise
+    _rooms_from_sketches(audit, ctx, document, sketch_rooms)
     return len(rows)
+
+
+SKETCH_ROOMS_MIN = 3  # en dessous, le croquis n'est pas lisible : les pièces des tableaux sont gardées
+
+
+def _rooms_from_sketches(audit: Audit, ctx: WorkerContext, document: dict[str, Any], labels: list[dict[str, Any]]) -> None:
+    """Pièces = noms écrits sur les croquis quand ils sont lisibles (texte du PDF), une seule fois chacune."""
+    unique: dict[str, dict[str, Any]] = {}
+    for r in labels:
+        unique.setdefault(room_key(r["name"]), r)
+    if len(unique) < SKETCH_ROOMS_MIN:
+        audit.add("pieces_croquis", "info",
+                  "Noms de pièces non lisibles sur les croquis (plans scannés) : pièces reprises des tableaux du rapport")
+        return
+    ctx.db.table("rooms").delete().eq("document_id", document["id"]).execute()
+    ctx.db.insert_many("rooms", [
+        {"building_id": document["building_id"], "document_id": document["id"], "name": shorten(r["name"], 120),
+         "source_page": r["source_page"], "source_excerpt": r["source_excerpt"]}
+        for r in unique.values()
+    ])
+    audit.add("pieces_croquis", "info", f"{len(unique)} pièce(s) reprise(s) des étiquettes des croquis")
 
 
 def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
@@ -561,7 +675,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     materials = db.select(
         "materials",
         "id, material, room, location, sample_ref, lab_ref, status, conclusion_mode, justification, justification_ref, "
-        "dossier_number, source_page, source_excerpt, uncertain_fields, created_at",
+        "dossier_number, source_page, source_excerpt, uncertain_fields, extraction_pass, created_at",
         document_id=document["id"], is_active=True,
     )
     expected = set(range(1, (document.get("page_count") or 0) + 1))
@@ -594,7 +708,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     ctx.keepalive()
     _check_chronology(audit, ctx)
     duplicates = _find_duplicates(ctx, document)
-    sketches = _extract_sketches(ctx, document, pages)
+    sketches = _extract_sketches(audit, ctx, document, pages)
 
     db.table("anomalies").delete().eq("document_id", document["id"]).eq("pass_number", 3).execute()
     ctx.log_anomaly(audit.anomalies)
