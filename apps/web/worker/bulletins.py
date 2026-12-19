@@ -23,6 +23,8 @@ _RESULT = re.compile(
     r"(POSITIF|N[ÉE]GATIF|Pr[ée]sence|Absence|Non\s+d[ée]tect[ée]e?)",
     re.IGNORECASE,
 )
+_VARIETY = re.compile(r"Vari[ée]t[ée]\s+d['’]?\s*amiante\s*:?\s*\|?\s*([A-Za-zéèÉ ,/+\-]+)", re.IGNORECASE)
+_KNOWN_VARIETIES = ("chrysotile", "amosite", "crocidolite", "actinolite", "anthophyllite", "trémolite", "tremolite")
 # « …_39 - 41/88 », « … / F1 - 1/6 », « …_GS CHAMBORD._8 - 4/88 »
 _SAMPLE_ID = re.compile(r"[_/.\s]\s*([A-Z]{0,3}\d{1,4}[A-Z]?)\s*-\s*\d+\s*/\s*\d+\s*$", re.IGNORECASE)
 
@@ -44,6 +46,11 @@ class Bulletin:
     nature: str
     status: str            # AMIANTE / NON_AMIANTE
     results: list[str] = field(default_factory=list)
+    varieties: list[str] = field(default_factory=list)  # Chrysotile, Amosite… (bulletins positifs)
+
+    @property
+    def fiber_type(self) -> str | None:
+        return ", ".join(self.varieties) if self.varieties else None
 
     @property
     def label(self) -> str:
@@ -70,6 +77,13 @@ def parse_bulletin(page: int, text: str) -> Bulletin | None:
         sample_id = m.group(1).upper() if m else None
     loc = _LOC.search(text)
     nat = _NAT.search(text)
+    varieties: list[str] = []
+    if status == "AMIANTE":
+        for m in _VARIETY.finditer(text):
+            for word in re.split(r"[\s,/+]+", m.group(1).lower()):
+                word = "trémolite" if word == "tremolite" else word
+                if word in _KNOWN_VARIETIES and word.capitalize() not in varieties:
+                    varieties.append(word.capitalize())
     return Bulletin(
         page=page,
         sample_id=sample_id,
@@ -77,6 +91,7 @@ def parse_bulletin(page: int, text: str) -> Bulletin | None:
         nature=_clean(nat.group(1)) if nat else "",
         status=status,
         results=results,
+        varieties=varieties,
     )
 
 

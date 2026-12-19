@@ -103,6 +103,7 @@ export interface Material {
   room: string | null;
   sample_ref: string | null;
   lab_ref: string | null;
+  fiber_type: string | null;
   status: MaterialStatus;
   conclusion_mode: ConclusionMode;
   justification: string | null;

@@ -250,6 +250,8 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
         uncertain = [f for f in (m.get("uncertain_fields") or []) if f not in _RESOLVED_BY_BULLETIN]
         update: dict[str, Any] = {"conclusion_mode": "ANALYSE", "lab_ref": lab_ref,
                                   "justification_ref": f"Bulletin d'analyse p. {b.page}"}
+        if b.fiber_type and b.status == "AMIANTE" and table_status in ("AMIANTE", "A_VERIFIER"):
+            update["fiber_type"] = b.fiber_type
         if table_status == b.status:
             update.update({
                 "justification": f"Résultat confirmé par le {source}, rattaché par {how_txt}",
@@ -268,16 +270,31 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
                       f"Statut complété depuis le bulletin page {b.page} : {b.status}"
                       + (" (bulletin scanné lu par OCR, à confirmer)" if from_ocr else ""),
                       b.page, b.label, material_id)
+        elif how != "localisation":
+            # Règle retenue : le résultat du bulletin d'analyse prime sur le tableau du rapport
+            if b.fiber_type and b.status == "AMIANTE":
+                update["fiber_type"] = b.fiber_type
+            update.update({
+                "status": b.status,
+                "justification": f"Statut du {source} retenu (le tableau du rapport indiquait {table_status}), "
+                                 f"rattaché par {how_txt}",
+                "uncertain_fields": uncertain,
+            })
+            audit.add("contradiction_bulletin", "warning",
+                      f"Le tableau indiquait {table_status}, le bulletin page {b.page} indique {b.status} : "
+                      "statut du bulletin retenu", m.get("source_page"),
+                      f"{m.get('source_excerpt') or ''} | {b.label}", material_id)
         else:
+            # Bulletin rattaché seulement par la pièce et la nature : on ne tranche pas seul
             update.update({
                 "status": "A_VERIFIER",
                 "justification": f"Contradiction : tableau {table_status}, {source}",
                 "uncertain_fields": uncertain + ["status"],
             })
             audit.add("contradiction_bulletin", "critical",
-                      f"Le tableau indique {table_status} mais le bulletin page {b.page} indique {b.status} : "
-                      "statut à trancher", m.get("source_page"), f"{m.get('source_excerpt') or ''} | {b.label}",
-                      material_id)
+                      f"Le tableau indique {table_status} mais le bulletin page {b.page} (rattaché par la pièce et "
+                      f"la nature) indique {b.status} : statut à trancher", m.get("source_page"),
+                      f"{m.get('source_excerpt') or ''} | {b.label}", material_id)
         ctx.db.table("materials").update(update).eq("id", material_id).execute()
 
     matched_pages = {b.page for b, _ in matches.values()}

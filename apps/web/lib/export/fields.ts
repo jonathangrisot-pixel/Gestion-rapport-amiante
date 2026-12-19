@@ -38,6 +38,14 @@ export const EXPORT_FIELDS: FieldDef[] = [
   { key: "analysis_or_justification", label: "Analyse ou justification", value: (i) => analysisLink(i.material) },
   { key: "sample_ref", label: "N° prélèvement", value: (i) => v(i.material.sample_ref) },
   { key: "lab_ref", label: "N° analyse / labo", value: (i) => v(i.material.lab_ref) },
+  {
+    key: "fiber_type",
+    label: "Type de fibre (bulletin)",
+    value: (i) =>
+      i.material.fiber_type
+        ? `Fibres d'amiante de type ${i.material.fiber_type.toLowerCase()}`
+        : i.material.status === "NON_AMIANTE" ? "" : NON_PRECISE,
+  },
   { key: "justification", label: "Justification", value: (i) => v(i.material.justification) },
   { key: "justification_ref", label: "Réf. justification", value: (i) => v(i.material.justification_ref) },
   { key: "location", label: "Emplacement", value: (i) => v([i.material.room, i.material.location].filter(Boolean).join(" — ")) },
