@@ -23,7 +23,7 @@ from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
 from ..rooms_survey import survey_rooms
 from ..zpso import is_zpso_report, zpso_numbers_listed
-from ..zpso_lab import own_lab_rows, prior_pv_page
+from ..zpso_lab import guess_page, own_lab_rows, prior_pv_page
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
@@ -303,7 +303,15 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
         if own:
             row = rows.get(own.group(1).zfill(3))
             if row is None:
-                missing.append(ref)
+                guess = guess_page(rows, own.group(1).zfill(3), m.get("room"), lab)
+                if guess is None:
+                    missing.append(ref)
+                    continue
+                page, sure = guess
+                update["justification_ref"] = (f"Bulletin d'analyse p. {page}" if sure
+                                               else f"Bulletin d'analyse p. {page} (ou page suivante)")
+                ctx.db.table("materials").update(update).eq("id", m["id"]).execute()
+                linked += 1
                 continue
             update["justification_ref"] = f"Bulletin d'analyse p. {row.page}"
             if row.status and row.status != m["status"]:

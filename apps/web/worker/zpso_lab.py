@@ -13,8 +13,11 @@ import re
 import unicodedata
 from dataclasses import dataclass
 
-_LAB_ROW = re.compile(r"^\W{0,4}(\d{3})\s*[|(\[]\s*[A-Z]{2,}", re.MULTILINE)
+_LAB_ROW = re.compile(r"^\W{0,4}(\d{3})\s*[|(\[]\s*(?:[A-Z]{2,}|\d{2}[A-Z])", re.MULTILINE)
 _CLIENT_ROW = re.compile(r"\|\s*\d{2}-(\d{3})\b")
+# 2e présentation : « DIA-VLL10-2610-011- | … » puis le n° du prélèvement en début de ligne suivante
+_CLIENT_ROW_2 = re.compile(r"[A-Z]{2,}[\w\-]*?\d-\s*(?:\|[^\n]*)?\n\s*(\d{3})\b")
+_ROOM_CODE = re.compile(r"\b([A-Z]{1,2}\d{2,3})\b")
 _NEGATIVE = re.compile(r"amiante\s+non\b|non\s*d[ée]tect", re.IGNORECASE)
 _FIBER = re.compile(r"\b(chrysotile|amosite|crocidolite|tr[ée]molite|actinolite|anthophyllite)\b", re.IGNORECASE)
 _CLIENT_REF = re.compile(r"R[ée]f[ée]rence\s+client\s*:\s*([^\n]{3,120})", re.IGNORECASE)
@@ -43,7 +46,7 @@ def own_lab_rows(pages: dict[int, str]) -> dict[str, LabRow]:
         for i, (pos, lab_no) in enumerate(starts):
             end = starts[i + 1][0] if i + 1 < len(starts) else len(text)
             segment = text[pos:end]
-            client = _CLIENT_ROW.search(segment[:400])
+            client = _CLIENT_ROW.search(segment[:400]) or _CLIENT_ROW_2.search(segment[:400])
             fibers = sorted({f.lower() for f in _FIBER.findall(segment)})
             negative = bool(_NEGATIVE.search(segment))
             status = ("AMIANTE" if fibers and not negative else "NON_AMIANTE" if negative and not fibers else None)
@@ -57,6 +60,34 @@ def own_lab_rows(pages: dict[int, str]) -> dict[str, LabRow]:
                 continue
             rows.setdefault(sample, LabRow(sample, number, status, ", ".join(fibers) or None, by))
     return rows
+
+
+def guess_page(rows: dict[str, LabRow], sample: str, room: str | None, pages: dict[int, str]) -> tuple[int, bool] | None:
+    """Ligne du bulletin illisible (OCR) : page déduite des prélèvements voisins. Retourne (page, sûre)."""
+    n = int(sample)
+    before = [rows[k] for k in sorted(rows) if int(k) < n]
+    after = [rows[k] for k in sorted(rows) if int(k) > n]
+    if not before or not after:
+        return None
+    a, b = before[-1].page, after[0].page
+    if a == b:
+        return a, True
+    candidates = [p for p in sorted(pages) if a <= p <= b and re.search(r"Mat[ée]riau", pages[p] or "")]
+    if len(candidates) == 1:
+        return candidates[0], True
+    codes = set(_ROOM_CODE.findall(room or ""))
+    if codes:
+        with_code = [p for p in candidates if codes & set(_ROOM_CODE.findall(_norm(pages[p])))]
+        if len(with_code) == 1:
+            return with_code[0], True
+    if b == a + 1:
+        per_page = max((sum(1 for r in rows.values() if r.page == p) for p in {r.page for r in rows.values()}), default=0)
+        count = {p: sum(1 for r in rows.values() if r.page == p) for p in (a, b)}
+        if count[a] >= per_page > count[b]:
+            return b, True
+        if count[b] >= per_page > count[a]:
+            return a, True
+    return a, False
 
 
 def prior_pv_page(pages: dict[int, str], report: str, sample: str) -> int | None:
