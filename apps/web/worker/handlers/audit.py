@@ -323,6 +323,14 @@ def _survey_rooms(audit: Audit, ctx: WorkerContext, document: dict[str, Any], pa
         existing[room_key(r.name)] = {"id": None, "name": r.name}
     if new_rows:
         ctx.db.insert_many("rooms", new_rows)
+    # La liste du rapport fait foi : une pièce lue ailleurs (croquis, tableau) qui porte le code d'une pièce
+    # de la liste (« Vestiaire R09 » / « Vestiaires R09 ») est un doublon de celle-ci.
+    if len(found) >= 5:
+        code = re.compile(r"\b([A-Z]{1,2}\d{2,3})\b")
+        listed = {c for r in found for c in code.findall(r.name)}
+        for room in ctx.db.select("rooms", "id, name, survey", document_id=document["id"]):
+            if room.get("survey") != "liste" and set(code.findall(room["name"] or "")) & listed:
+                ctx.db.table("rooms").delete().eq("id", room["id"]).execute()
     not_visited = [r for r in found if not r.visited]
     if not_visited:
         audit.add("locaux_non_visites", "warning",
@@ -977,8 +985,9 @@ def _extract_sketches(audit: Audit, ctx: WorkerContext, document: dict[str, Any]
             twin = next((k for k in known if hash_distance(k["image_hash"], fingerprint) <= SAME_SKETCH_MAX_DISTANCE), None)
             if twin is not None:
                 audit.add("croquis_doublon", "info",
-                          f"Croquis page {n} identique à un croquis déjà repris (page {twin['page_number']} d'un autre "
-                          "rapport du bâtiment) : non repris une seconde fois", n)
+                          f"Croquis page {n} identique à un croquis déjà repris (page {twin['page_number']} "
+                          + ("de ce rapport" if twin["document_id"] == document["id"] else "d'un autre rapport du bâtiment")
+                          + ") : non repris une seconde fois", n)
                 continue
             known.append({"document_id": document["id"], "page_number": n, "image_hash": fingerprint})
             png, width, height = render_png(page, dpi=110)
