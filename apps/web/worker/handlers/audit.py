@@ -17,7 +17,7 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
-from ..bulletins import Bulletin, location_score, match_bulletins, parse_bulletins, sample_ids_of
+from ..bulletins import Bulletin, _tokens, location_score, match_bulletins, parse_bulletins, sample_ids_of
 from .heuristics import PROSE
 from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
@@ -28,6 +28,7 @@ from ..text_utils import (
     VISITED_PARTS_PATTERN,
     detect_status,
     norm,
+    canon_ref,
     norm_ref,
     plausible_room,
     room_key,
@@ -129,12 +130,16 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
         if m.get("source_page"):
             by_page.setdefault(m["source_page"], []).append(m)
     numbers = {p["page_number"]: p for p in pages}
+    # n° déjà recensés ailleurs dans le rapport (récapitulatif, photos, plan) : pas de ligne manquante
+    known = {sid for m in materials for sid in sample_ids_of(m)}
 
     for p in pages:
         n = p["page_number"]
         text = _page_text(p)
         # Les références citées dans une phrase de commentaire ne sont pas des lignes de tableau
-        refs = find_sample_refs(_without_prose(text))
+        refs = [r for r in find_sample_refs(_without_prose(text)) if canon_ref(r) not in known]
+        if p.get("is_sketch_candidate"):
+            refs = []  # plan de repérage : les n° y localisent des prélèvements déjà listés
         if n in skipped or dta_doc or DTA_PAGE.search(text[:800]):
             continue  # lignes écartées volontairement, ou DTA (récapitulatif sans matériau propre)
         if (p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs
@@ -149,7 +154,8 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
             tail = last_rows[-1] if last_rows else None
             incomplete = tail is not None and (tail["status"] == "A_VERIFIER" or tail["material"].startswith("À vérifier"))
             next_text = _page_text(nxt) or ""
-            if incomplete or (not first_next and find_sample_refs(next_text)
+            next_refs = [r for r in find_sample_refs(next_text) if canon_ref(r) not in known]
+            if incomplete or (not first_next and next_refs and not nxt.get("is_sketch_candidate")
                               and not VISITED_PARTS_PATTERN.search(next_text)):
                 audit.add("tableau_coupe", "warning",
                           f"Tableau continu entre les pages {n} et {n + 1} : vérifier la ligne à cheval",
@@ -366,9 +372,60 @@ def _same_place(a: dict[str, Any], b: dict[str, Any]) -> bool:
     return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5
 
 
+def _same_material(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    wa, wb = _tokens(a.get("material")), _tokens(b.get("material"))
+    return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5
+
+
 def _single_sample(m: dict[str, Any]) -> str | None:
     ids = sample_ids_of(m)
     return next(iter(ids)) if len(ids) == 1 else None
+
+
+def _content_key(r: dict[str, Any]) -> frozenset[str]:
+    return frozenset(_tokens(" ".join(str(r.get(k) or "") for k in ("material", "room", "location"))))
+
+
+def _merge_within_document(ctx: WorkerContext, document: dict[str, Any], rows: list[dict[str, Any]]) -> int:
+    """Doublons d'un même rapport : tableau de conclusion repris dans la liste détaillée (même matériau, même
+    pièce, même résultat), et fiche d'identification d'un échantillon dont la ligne cite plusieurs n° (« P3, P5 »).
+    La ligne gardée est celle qui porte les n° de prélèvement, sinon la première."""
+    doc_rows = sorted((r for r in rows if r["document_id"] == document["id"] and r["is_active"]),
+                      key=lambda r: (r.get("source_page") or 0, r.get("created_at") or ""))
+    merged = 0
+
+    def absorb(keeper: dict[str, Any], other: dict[str, Any], why: str) -> None:
+        nonlocal merged
+        note = (f"{SAME_SAMPLE_MARK} la ligne page {keeper.get('source_page')} "
+                f"({keeper.get('room') or keeper.get('location') or 'pièce non précisée'}) : {why}")
+        ctx.db.table("materials").update({"is_active": False, "merged_into": keeper["id"], "justification": note}) \
+            .eq("id", other["id"]).execute()
+        other["is_active"] = False
+        other["justification"] = note
+        merged += 1
+
+    for i, r in enumerate(doc_rows):
+        key = _content_key(r)
+        if not r["is_active"] or not key:
+            continue
+        for o in doc_rows[i + 1:]:
+            if not o["is_active"] or o["status"] != r["status"] or _content_key(o) != key:
+                continue
+            a, b = sample_ids_of(r), sample_ids_of(o)
+            if a and b and a != b:
+                continue
+            keeper, other = (o, r) if b and not a else (r, o)
+            absorb(keeper, other, "même matériau, même pièce et même résultat, recensé deux fois dans le rapport")
+            if keeper is o:
+                break
+    for m in doc_rows:
+        ids = sample_ids_of(m)
+        if len(ids) < 2 or not m["is_active"]:
+            continue
+        for o in doc_rows:
+            if o is not m and o["is_active"] and o["status"] == m["status"] and _single_sample(o) in ids:
+                absorb(m, o, f"échantillon {_single_sample(o)} déjà cité par cette ligne")
+    return merged
 
 
 def _merge_same_sample(audit: Audit, ctx: WorkerContext, document: dict[str, Any]) -> None:
@@ -379,10 +436,11 @@ def _merge_same_sample(audit: Audit, ctx: WorkerContext, document: dict[str, Any
     rows = ctx.db.select(
         "materials",
         "id, document_id, room, location, material, sample_ref, lab_ref, status, justification, justification_ref, "
-        "source_page, report_date, dossier_number, is_active, merged_into, created_at",
+        "source_page, report_date, dossier_number, is_active, merged_into, created_at, uncertain_fields, source_excerpt",
         building_id=document["building_id"],
     )
     rows = [r for r in rows if r["is_active"] or (r.get("justification") or "").startswith(SAME_SAMPLE_MARK)]
+    merged_here = _merge_within_document(ctx, document, rows)
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for r in rows:
         sid = _single_sample(r)
@@ -410,10 +468,24 @@ def _merge_same_sample(audit: Audit, ctx: WorkerContext, document: dict[str, Any
                 .eq("id", o["id"]).execute()
             o["is_active"] = False
 
-    merged_here = 0
     for (_, sid), members in groups.items():
         live = [r for r in members if not (r.get("justification") or "").startswith(SAME_SAMPLE_MARK) or r["is_active"]]
-        if len(members) < 2 or len({r["status"] for r in members}) != 1:
+        statuses = {r["status"] for r in members}
+        if len(statuses) == 2 and "A_VERIFIER" in statuses:
+            # Même n° sans résultat ailleurs dans le rapport (récapitulatif des prélèvements) : rejoint la ligne conclue,
+            # sauf si le doute vient d'une contradiction (champ « status » incertain)
+            if not any(r["status"] == "A_VERIFIER" and re.search(r"annotation|positif|n[ée]gatif|pr[ée]sence|absence|amiant",
+                                                                  r.get("source_excerpt") or "", re.IGNORECASE)
+                       for r in members):
+                members = sorted(members, key=lambda r: r["status"] == "A_VERIFIER")
+                statuses = {members[0]["status"]}
+                members = [m for m in members if m["status"] == members[0]["status"]] + \
+                          [m for m in members if m["status"] == "A_VERIFIER"]
+                keeper = members[0]
+                merge(keeper, members, f"(échantillon {sid}, résultat donné par cette ligne) : regroupée")
+                merged_here += len(members) - 1
+                continue
+        if len(members) < 2 or len(statuses) != 1:
             continue
         # Ligne du prélèvement : rattachée au bulletin par son n° ou sa pièce, sinon la première du tableau
         keeper = sorted(members, key=lambda r: (
@@ -439,7 +511,8 @@ def _merge_same_sample(audit: Audit, ctx: WorkerContext, document: dict[str, Any
         keeper = sorted(originals, key=lambda r: (str(r.get("report_date") or "9999"), r.get("created_at") or ""))[0]
         copies = [r for r in members if r["document_id"] != keeper["document_id"]
                   and (not confirmed(r) or norm_ref(r.get("dossier_number")) == norm_ref(keeper.get("dossier_number")))
-                  and (confirmed(keeper) or _same_place(keeper, r))]
+                  # même n° ne suffit pas (« P1 » se répète d'un rapport à l'autre) : même pièce et même matériau
+                  and _same_place(keeper, r) and _same_material(keeper, r)]
         if copies:
             merge(keeper, copies, f"d'un autre rapport du bâtiment (échantillon {sid}, bulletin dans le rapport "
                                   f"du {keeper.get('report_date') or 'date non précisée'}) : regroupée")
@@ -486,6 +559,26 @@ def _material_from_bulletin(document: dict[str, Any], b: Bulletin) -> dict[str, 
     }
 
 
+def _ref_in_lab_text(text: str, ref: str) -> bool:
+    """Le n° de prélèvement (ou chacun des n° « P3, P5 ») figure dans la page du laboratoire, écrit tel quel ou
+    complété de zéros (« P0003 »), en tolérant la lecture OCR du zéro en « O »."""
+    parts = [p for p in re.split(r"[,;\s]+", ref or "") if p]
+    if not parts:
+        return False
+    for part in parts:
+        m = re.fullmatch(r"([A-Za-z]{1,3})-?0*(\d{1,4}[A-Za-z]?)", part)
+        if m is None:
+            if not text_contains(text, part):
+                return False
+            continue
+        pattern = rf"(?<![A-Za-z0-9]){re.escape(m.group(1))}\s?[-_]?[0OoDQ]*{re.escape(m.group(2))}(?![0-9])"
+        # « Référence échantillon : 002EW093509_003 » : n° de dossier suivi du rang de l'échantillon
+        suffix = rf"[0-9A-Z]{{6,}}_0*{re.escape(m.group(2))}(?![0-9])"
+        if not re.search(pattern, text, re.IGNORECASE) and not re.search(suffix, text, re.IGNORECASE):
+            return False
+    return True
+
+
 def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]],
                matched: set[str] | None = None, bulletin_pages: set[int] | None = None) -> int:
     matched = matched or set()
@@ -495,27 +588,27 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
         return 0
     lab_text = {p["page_number"]: _page_text(p) for p in lab_pages}
     ocr_pages = {p["page_number"] for p in lab_pages if p.get("text_source") == "ocr"}
-    known = {norm_ref(m["sample_ref"]) for m in materials if m.get("sample_ref")}
-    for m in materials:  # n° d'analyse (« 12 » ou « 12, 13 ») : connus aussi
-        for part in re.split(r"[,;\s]+", m.get("lab_ref") or ""):
-            if part:
-                known.add(norm_ref(part))
+    # n° de prélèvement et n° d'analyse (« 12 » ou « 12, 13 », « P3, P5 ») ; « P0003 » = « P3 »
+    known = {sid for m in materials for sid in sample_ids_of(m)}
     completed = 0
 
     for m in materials:
         ref = m.get("sample_ref")
         if m["id"] in matched or not ref or m["conclusion_mode"] not in ("ANALYSE", "A_VERIFIER"):
             continue
-        hits = [(n, t) for n, t in lab_text.items() if text_contains(t, ref)]
+        hits = [(n, t) for n, t in lab_text.items() if _ref_in_lab_text(t, ref)]
         if not hits and len(norm_ref(ref)) >= 2:
-            audit.add("analyse_introuvable", "warning",
-                      f"Prélèvement « {ref} » sans résultat retrouvé dans les pages laboratoire du rapport",
+            # Pages du laboratoire lues par OCR seulement et résultat déjà donné par le rapport : n° mal lu probable
+            ocr_only = bool(ocr_pages) and m["status"] != "A_VERIFIER"
+            audit.add("analyse_introuvable", "info" if ocr_only else "warning",
+                      f"Prélèvement « {ref} » sans résultat retrouvé dans les pages laboratoire du rapport"
+                      + (" (pages scannées lues par OCR : n° probablement mal lu)" if ocr_only else ""),
                       m.get("source_page"), m.get("source_excerpt"), m["id"])
             continue
         if m["status"] == "A_VERIFIER" and hits:
             for n, t in hits:
                 for line in t.splitlines():
-                    if text_contains(line, ref):
+                    if _ref_in_lab_text(line, ref):
                         status = detect_status(line)
                         if status != "A_VERIFIER":
                             uncertain = [f for f in (m.get("uncertain_fields") or []) if f != "status"]
@@ -547,7 +640,9 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
         # Seules les lignes de résultat comptent (pas les références de normes ou de décrets)
         result_lines = "\n".join(l for l in t.splitlines() if RESULT_LINE.search(l))
         for ref in sorted(set(find_sample_refs(result_lines))):
-            if norm_ref(ref) not in known and len(norm_ref(ref)) >= 2:
+            if re.search(rf"(?:ISO|NF\s*X?|EN)\s*{re.escape(ref)}", t, re.IGNORECASE):
+                continue  # référence de norme (« NF ISO 22262-1 »), pas un échantillon
+            if canon_ref(ref) not in known and len(norm_ref(ref)) >= 2:
                 line = next((l for l in t.splitlines() if ref in l), "")
                 if n in ocr_pages:
                     # Le texte OCR peut déformer une référence : alerte non bloquante

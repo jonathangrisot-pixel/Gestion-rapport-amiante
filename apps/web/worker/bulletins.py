@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 
-from .text_utils import norm, norm_ref
+from .text_utils import canon_ref, norm, norm_ref
 
 _REF = re.compile(r"R[ée]f[ée]rence\s+client\s*:?\s*([^\n]+)", re.IGNORECASE)
 _LOC = re.compile(r"Localisation\s*:?\s*([^\n]+)", re.IGNORECASE)
@@ -111,9 +111,13 @@ def parse_bulletins(page: int, text: str) -> list[Bulletin]:
     text = text or ""
     if _MULTI_HINT.search(text):
         blocks = list(_MULTI_BLOCK_SORTED.finditer(text)) or list(_MULTI_BLOCK.finditer(text))
+        # Bornes de tous les échantillons, y compris ceux dont le n° est illisible (« B$3 ») : le résultat d'un
+        # échantillon illisible ne doit jamais être attribué à l'échantillon précédent
+        bounds = sorted({b.start() for b in _MULTI_HINT.finditer(text)} | {b.start() for b in blocks})
         out: list[Bulletin] = []
         for i, m in enumerate(blocks):
-            body = text[m.end(): blocks[i + 1].start() if i + 1 < len(blocks) else len(text)]
+            end = next((b for b in bounds if b > m.start()), len(text))
+            body = text[m.end(): max(end, m.end())]
             words = [w for w in _MULTI_RESULT.findall(body)]
             results = [_presence_value(w) for w in words]
             if not results or any(r is None for r in results):
@@ -200,8 +204,8 @@ def sample_ids_of(material: dict) -> set[str]:
     ids = set()
     for value in (material.get("sample_ref"), material.get("lab_ref")):
         for part in re.split(r"[,;\s]+", value or ""):
-            if norm_ref(part):
-                ids.add(norm_ref(part))
+            if canon_ref(part):
+                ids.add(canon_ref(part))
     return ids
 
 
@@ -247,7 +251,7 @@ def match_bulletins(bulletins: list[Bulletin], materials: list[dict]) -> dict[st
     by_id: dict[str, list[Bulletin]] = {}
     for b in bulletins:
         if b.sample_id:
-            by_id.setdefault(norm_ref(b.sample_id), []).append(b)
+            by_id.setdefault(canon_ref(b.sample_id), []).append(b)
 
     matches: dict[str, tuple[Bulletin, str]] = {}
     for m in materials:
@@ -258,7 +262,7 @@ def match_bulletins(bulletins: list[Bulletin], materials: list[dict]) -> dict[st
     for m in materials:
         if m["id"] in matches or sample_ids_of(m):
             continue
-        cited = {norm_ref(x) for x in _DITO_REF.findall(m.get("source_excerpt") or "")}
+        cited = {canon_ref(x) for x in _DITO_REF.findall(m.get("source_excerpt") or "")}
         hits = [b for sid in cited for b in by_id.get(sid, [])]
         if len({b.key for b in hits}) == 1:
             matches[m["id"]] = (hits[0], "renvoi")

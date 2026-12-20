@@ -60,7 +60,7 @@ ILLUSTRATION_LABEL = re.compile(r"^\s*mat[ée]riau\s*:", re.IGNORECASE | re.MULT
 
 def is_illustration_page(text: str, image_count: int) -> bool:
     """Fiche photo / album : reprend des matériaux déjà recensés dans la synthèse (pas de nouvelle ligne)."""
-    if re.search(r"album\s+photo", text or "", re.IGNORECASE):
+    if re.search(r"album\s+photo|reportage\s+photographique|photos?\s+repr[ée]sentant", text or "", re.IGNORECASE):
         return True
     if image_count >= 10 and len(text or "") < 800:
         return True  # planche de photos

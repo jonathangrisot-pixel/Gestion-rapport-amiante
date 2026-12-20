@@ -19,7 +19,7 @@ from ..text_utils import (
     text_contains,
 )
 from ..pdf_utils import open_pdf
-from ..tables import TableState, cited_report, extract_page_tables, rows_to_materials
+from ..tables import REPORT_BANNER, TableState, cited_report, extract_page_tables, rows_to_materials
 from . import heuristics
 
 log = logging.getLogger(__name__)
@@ -271,6 +271,8 @@ def _keep_own_rows(document: dict[str, Any], task: dict[str, Any], rows: list[di
         page = row.get("source_page")
         if page in lab_pages:
             continue  # bulletin d'analyse : rapproché des lignes en passe 3, jamais lu comme un tableau
+        if REPORT_BANNER.search(" ".join(str(row.get(k) or "") for k in ("material", "room", "source_excerpt"))):
+            continue  # cartouche d'en-tête répété sur chaque page, lu comme une ligne
         origin = prior_result(row, document)
         if origin:
             prior.append((row, origin))

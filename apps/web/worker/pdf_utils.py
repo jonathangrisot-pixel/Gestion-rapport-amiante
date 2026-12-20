@@ -87,10 +87,13 @@ def analyse_page(
     # Page scannée : peu de texte natif (souvent seulement l'en-tête) et une image couvrant la page
     # Longueur utile : le texte trié par position est complété d'espaces d'alignement
     native_len = len(re.sub(r"\s+", " ", result.native_text))
-    scanned_image = native_len < 700 and (
+    scanned_image = (native_len < 700 and (
         image_cover > 0.4
         # bulletin d'analyse collé en image sous le titre de section, parfois en petit format
         or (image_cover > 0.2 and re.search(r"bulletin\s+d['’]\s*analyse", result.native_text, re.IGNORECASE) is not None)
+    )) or (
+        # en-tête de rapport répété sur chaque page (≈ 800 caractères) au-dessus d'un PV de laboratoire en image
+        native_len < 900 and image_cover > 0.45
     )
     if (native_len < ocr_min_chars or scanned_image) and ocr_enabled:
         try:

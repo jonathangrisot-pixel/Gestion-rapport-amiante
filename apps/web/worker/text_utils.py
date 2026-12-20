@@ -29,6 +29,13 @@ def norm_ref(value: str | None) -> str:
     return re.sub(r"[^a-z0-9]", "", strip_accents(value).lower())
 
 
+def canon_ref(value: str | None) -> str:
+    """N° d'échantillon comparable d'une source à l'autre : « P0003 », « PO003 » (OCR) et « P3 » donnent « p3 »."""
+    ref = norm_ref(value)
+    m = re.fullmatch(r"([a-z]{1,3}?)[0o]*(\d{1,4}[a-z]?)", ref)
+    return f"{m.group(1)}{m.group(2)}" if m else ref
+
+
 def text_contains(haystack: str, needle: str | None) -> bool:
     """Vrai si `needle` figure dans `haystack` (comparaison tolérante aux espaces/accents/ponctuation)."""
     if not needle:
@@ -131,6 +138,8 @@ DOSSIER_PATTERN_2 = re.compile(
 HEADER_REPORT_NUMBER_PATTERN = re.compile(
     r"(?:^|\n)\s*Rap(?:port)?\.?\s*N[°ºo]\.?\s*:\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})", re.IGNORECASE
 )
+# En-tête de page « Référence : 002EW093509 » (n° de dossier seul sur sa ligne, avec au moins 6 chiffres)
+HEADER_REFERENCE_PATTERN = re.compile(r"(?:^|\n)\s*R[ée]f[ée]rence\s*:\s*([A-Z0-9]*\d{6}[A-Z0-9]*)\s*(?=\n|$)", re.IGNORECASE)
 # Tableau « liste des parties de l'immeuble visitées » : codes de salles, pas des prélèvements
 VISITED_PARTS_PATTERN = re.compile(
     # le texte trié par position intercale les colonnes : tolère du texte entre les mots-clés
@@ -140,7 +149,7 @@ VISITED_PARTS_PATTERN = re.compile(
 )
 HEADER_DATE_PATTERN = re.compile(r"(?:^|\n)\s*Date\s*:\s*(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})", re.IGNORECASE)
 REPORT_DATE_PATTERN = re.compile(
-    r"(?:rapport\s+[ée]tabli\s+le|date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"
+    r"(?:rapport\s+(?:n[°o]\s*:?\s*[\w\-/]+\s+)?[ée]tabli\s+le|date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"
     r"\s*[:\-]?\s*(?:le\s+)?"
     r"(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}|\d{1,2}(?:er)?\s+[A-Za-zéûè]+\s+\d{4})",
     re.IGNORECASE,

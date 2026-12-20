@@ -10,6 +10,7 @@ from ..pdf_utils import open_pdf
 from ..text_utils import (
     DOSSIER_PATTERN,
     DOSSIER_PATTERN_2,
+    HEADER_REFERENCE_PATTERN,
     HEADER_DATE_PATTERN,
     HEADER_REPORT_NUMBER_PATTERN,
     REPORT_DATE_PATTERN,
@@ -68,7 +69,7 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
             break
     else:
         for number, text in pages:
-            m = HEADER_REPORT_NUMBER_PATTERN.search(text)
+            m = HEADER_REPORT_NUMBER_PATTERN.search(text) or HEADER_REFERENCE_PATTERN.search(text)
             if m and not re.fullmatch(r"\d{1,3}\s*/\s*\d{1,3}", m.group(1).strip(" .-")):  # « Rap. n° : 1/1 »
                 values["dossier_number"] = m.group(1).strip(" .-/")
                 sources["dossier_number"] = {
