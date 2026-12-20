@@ -23,6 +23,7 @@ from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
 from ..rooms_survey import survey_rooms
 from ..zpso import is_zpso_report, zpso_numbers_listed
+from ..zpso_lab import own_lab_rows, prior_pv_page
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
@@ -280,6 +281,50 @@ def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
     for i in range(0, len(remove), 100):
         ctx.db.table("rooms").delete().in_("id", remove[i:i + 100]).execute()
     return len(remove)
+
+
+def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]],
+                        materials: list[dict[str, Any]]) -> None:
+    """Rapport par ZPSO : chaque fiche reçoit la page de son bulletin (labo du rapport ou PV antérieur annexé),
+    pour ouvrir l'analyse depuis la liste. Le résultat de la fiche n'est pas remplacé par une lecture OCR :
+    un désaccord est signalé, à contrôler sur le bulletin."""
+    lab = {p["page_number"]: _page_text(p) for p in pages if p.get("is_lab_page")}
+    if not lab:
+        return
+    rows = own_lab_rows(lab)
+    linked = prior = 0
+    missing: list[str] = []
+    for m in materials:
+        if (m.get("justification_ref") or "").startswith("Bulletin"):
+            continue
+        ref = (m.get("sample_ref") or "").strip()
+        update: dict[str, Any] = {}
+        own = re.fullmatch(r"P(\d{2,4})", ref, re.IGNORECASE)
+        if own:
+            row = rows.get(own.group(1).zfill(3))
+            if row is None:
+                missing.append(ref)
+                continue
+            update["justification_ref"] = f"Bulletin d'analyse p. {row.page}"
+            if row.status and row.status != m["status"]:
+                audit.add("contradiction_bulletin", "warning",
+                          f"{ref} : la fiche indique {m['status']}, le bulletin page {row.page} (lu par OCR) semble "
+                          f"indiquer {row.status} : à contrôler sur le bulletin", m.get("source_page"),
+                          m.get("source_excerpt"), m["id"])
+            elif row.fiber and m["status"] == "AMIANTE" and not m.get("fiber_type"):
+                update["fiber_type"] = row.fiber
+            linked += 1
+        else:
+            origin = re.match(r"Rapport ant[ée]rieur\s+(.+)$", m.get("justification_ref") or "")
+            page = prior_pv_page(lab, origin.group(1), ref) if origin and ref else None
+            if page is None:
+                continue
+            update["justification_ref"] = f"Bulletin d'analyse p. {page} (PV antérieur, rapport {origin.group(1)})"
+            prior += 1
+        ctx.db.table("materials").update(update).eq("id", m["id"]).execute()
+    audit.add("metadonnees", "info",
+              f"Bulletins reliés : {linked} prélèvement(s) du rapport, {prior} reprise(s) de PV antérieur"
+              + (f" ; sans ligne lisible dans le bulletin : {', '.join(missing[:20])}" if missing else ""))
 
 
 def _check_zpso(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
@@ -1067,7 +1112,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     materials = db.select(
         "materials",
         "id, material, room, location, sample_ref, lab_ref, status, conclusion_mode, justification, justification_ref, "
-        "dossier_number, source_page, source_excerpt, uncertain_fields, extraction_pass, created_at",
+        "dossier_number, source_page, source_excerpt, uncertain_fields, extraction_pass, fiber_type, created_at",
         document_id=document["id"], is_active=True,
     )
     expected = set(range(1, (document.get("page_count") or 0) + 1))
@@ -1093,6 +1138,8 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     _check_refs(audit, materials)
     _dedupe_rooms(ctx, document)
     matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
+    if zpso:
+        _link_zpso_evidence(audit, ctx, pages, materials)
     completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages, zpso)
     _merge_same_sample(audit, ctx, document)
     _post_1997_proof(audit, ctx, pages, materials)

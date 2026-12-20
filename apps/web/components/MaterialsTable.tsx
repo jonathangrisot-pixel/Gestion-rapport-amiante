@@ -340,6 +340,11 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
                       <button className="btn-secondary text-xs" type="button" title="Afficher seulement la page du rapport" onClick={() => openPage(m)}>
                         👁 Voir la page {m.source_page ?? "?"}
                       </button>
+                      {bp !== null && bp !== m.source_page && (
+                        <button className="btn-secondary ml-1 text-xs" type="button" title="Afficher le bulletin d'analyse du laboratoire" onClick={() => openPage(m, bp)}>
+                          🧪 Voir l&apos;analyse p. {bp}
+                        </button>
+                      )}
                       {!readOnly && flagged && m.status !== "A_VERIFIER" && (
                         <button className="btn-ghost text-xs text-emerald-700" type="button" onClick={() => void markChecked(m)}>C&apos;est bon</button>
                       )}
