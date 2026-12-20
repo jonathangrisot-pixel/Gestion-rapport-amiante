@@ -174,6 +174,11 @@ export interface Room {
   marker: string | null;
   source_page: number | null;
   source_excerpt: string | null;
+  /** false : local cité comme non visité par le rapport (motif dans visit_note) */
+  visited: boolean;
+  visit_note: string | null;
+  /** "liste" : pièce reprise de la liste des locaux du rapport */
+  survey: string | null;
   created_at: string;
 }
 

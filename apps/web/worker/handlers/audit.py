@@ -21,6 +21,8 @@ from ..bulletins import Bulletin, _tokens, location_score, match_bulletins, pars
 from .heuristics import PROSE
 from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
+from ..rooms_survey import survey_rooms
+from ..zpso import is_zpso_report
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
@@ -280,6 +282,42 @@ def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
     return len(remove)
 
 
+def _survey_rooms(audit: Audit, ctx: WorkerContext, document: dict[str, Any], pages: list[dict[str, Any]]) -> None:
+    """Pièces de la liste des locaux visités / non visités du rapport. Une pièce déjà connue (lignes du
+    tableau) est seulement marquée ; les autres sont ajoutées. La mention « non visitée » garde son motif."""
+    try:
+        pdf = open_pdf(ctx.db.cached_pdf(document))
+    except Exception:  # noqa: BLE001 - lecture du texte seul
+        pdf = None
+    try:
+        found = survey_rooms(pdf, {p["page_number"]: _page_text(p) for p in pages})
+    finally:
+        if pdf is not None:
+            pdf.close()
+    ctx.db.table("rooms").delete().eq("document_id", document["id"]).eq("survey", "liste").execute()
+    if not found:
+        return
+    existing = {room_key(r["name"]): r for r in ctx.db.select("rooms", "id, name", document_id=document["id"])}
+    new_rows = []
+    for r in found:
+        known = existing.get(room_key(r.name))
+        if known:
+            ctx.db.table("rooms").update({"visited": r.visited, "visit_note": r.note}).eq("id", known["id"]).execute()
+            continue
+        new_rows.append({"building_id": document["building_id"], "document_id": document["id"], "name": r.name,
+                         "level": r.level, "source_page": r.page, "source_excerpt": r.excerpt,
+                         "visited": r.visited, "visit_note": r.note, "survey": "liste"})
+        existing[room_key(r.name)] = {"id": None, "name": r.name}
+    if new_rows:
+        ctx.db.insert_many("rooms", new_rows)
+    not_visited = [r for r in found if not r.visited]
+    if not_visited:
+        audit.add("locaux_non_visites", "warning",
+                  f"{len(not_visited)} local(aux) non visité(s) : "
+                  + " ; ".join(f"{shorten(r.name, 60)}" + (f" ({shorten(r.note, 80)})" if r.note else "") for r in not_visited[:10]),
+                  not_visited[0].page)
+
+
 def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]],
                      materials: list[dict[str, Any]]) -> tuple[set[str], set[int]]:
     """Recoupe chaque ligne avec son bulletin d'analyse. Retourne (lignes rattachées, pages bulletin)."""
@@ -366,8 +404,16 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
 
     matched_keys = {b.key for b, _ in matches.values()}
     created: list[dict[str, Any]] = []
+    zpso = is_zpso_report([_page_text(p) for p in pages])
+    page_texts = {p["page_number"]: _page_text(p) for p in pages}
+    annexed: list[Bulletin] = []
     for b in bulletins:
         if b.key in matched_keys:
+            continue
+        if zpso or _older_bulletin(page_texts.get(b.page, ""), audit.document.get("report_date")):
+            # PV d'un rapport antérieur joint en annexe (résultat repris, déjà dans le rapport d'origine) ou
+            # rapport par ZPSO, dont chaque fiche cite déjà son échantillon : jamais une ligne de plus.
+            annexed.append(b)
             continue
         positive = b.status == "AMIANTE"
         # Une ligne libre de la même pièce existe (nature écrite autrement) : on signale, on ne double pas.
@@ -384,12 +430,37 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
                   f"Bulletin d'analyse page {b.page} ({b.label} : {b.status}) non rattaché : {reason}"
                   + (" : matériau amianté à reprendre" if positive else " : vérifier qu'il ne manque pas une ligne"),
                   b.page, b.label)
+    if annexed:
+        audit.add("bulletin_annexe", "info",
+                  f"{len(annexed)} bulletin(s) d'analyse non rattaché(s) à une ligne de ce rapport (PV de rapports "
+                  f"antérieurs joints en annexe) : aucune ligne créée (pages {_ranges(sorted({b.page for b in annexed}))})",
+                  annexed[0].page)
     if created:
         ctx.db.insert_many("materials", created)
         audit.add("bulletin_sans_ligne", "info",
                   f"{len(created)} matériau(x) absent(s) du tableau créé(s) à partir de leur bulletin d'analyse "
                   f"(pages {', '.join(str(m['source_page']) for m in created)})")
     return set(matches), bulletin_pages
+
+
+_DATE = re.compile(r"\b(\d{1,2})[/.](\d{1,2})[/.](\d{4})\b")
+
+
+def _older_bulletin(text: str, report_date: str | None) -> bool:
+    """Bulletin daté (édition, réception) de plus d'un an avant le rapport : PV d'un repérage antérieur."""
+    if not report_date:
+        return False
+    try:
+        report = date.fromisoformat(str(report_date)[:10])
+    except ValueError:
+        return False
+    dates = []
+    for d, m, y in _DATE.findall(text or ""):
+        try:
+            dates.append(date(int(y), int(m), int(d)))
+        except ValueError:
+            continue
+    return bool(dates) and (report - max(dates)).days > 365
 
 
 SAME_SAMPLE_MARK = "Même prélèvement que"
@@ -992,6 +1063,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     _check_pages(audit, pages, materials, _skipped_pages(ctx, document))
     _check_refs(audit, materials)
     _dedupe_rooms(ctx, document)
+    _survey_rooms(audit, ctx, document, pages)
     matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
     completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages)
     _merge_same_sample(audit, ctx, document)

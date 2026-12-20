@@ -19,6 +19,7 @@ from ..text_utils import (
     text_contains,
 )
 from ..pdf_utils import open_pdf
+from ..zpso import zpso_rows
 from ..tables import REPORT_BANNER, TableState, cited_report, extract_page_tables, rows_to_materials
 from . import heuristics
 
@@ -65,7 +66,7 @@ def validate_material(
 
     row = {k: raw.get(k) for k in (
         "material", "material_type", "location", "room", "sample_ref", "lab_ref", "status", "conclusion_mode",
-        "justification", "justification_ref", "dossier_number",
+        "justification", "justification_ref", "dossier_number", "fiber_type",
     )}
     for key, value in list(row.items()):
         if isinstance(value, str):
@@ -161,6 +162,20 @@ def _apply_llm_metadata(ctx: WorkerContext, document: dict[str, Any], meta: dict
         update["metadata_source"] = sources
         ctx.db.table("documents").update(update).eq("id", document["id"]).execute()
         document.update(update)
+
+
+def _is_zpso_document(ctx: WorkerContext, document_id: str) -> bool:
+    """Rapport organisé par ZPSO : liste « Zones présentant des similitudes d'ouvrages » et fiches « ZPSO #n »."""
+    try:
+        listed = (ctx.db.table("document_pages").select("page_number").eq("document_id", document_id)
+                  .ilike("native_text", "%similitudes d%ouvrage%").limit(1).execute().data or [])
+        if not listed:
+            return False
+        fiches = (ctx.db.table("document_pages").select("page_number").eq("document_id", document_id)
+                  .ilike("native_text", "%Localisation :%").ilike("native_text", "%ZPSO%#%").limit(3).execute().data or [])
+        return len(fiches) >= 3
+    except Exception:  # noqa: BLE001 - détection impossible : lecture habituelle
+        return False
 
 
 def _layout_tables(ctx: WorkerContext, document_id: str, first: int, last: int) -> dict[int, Any]:
@@ -331,13 +346,14 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     document = db.get_document(task["document_id"])
     first, last = int(task["page_from"]), int(task["page_to"])
 
+    zpso = _is_zpso_document(ctx, document["id"])
     page_rows = (
         db.table("document_pages")
         .select("page_number, native_text, ocr_text, vision_text, text_source, is_lab_page, is_sketch_candidate, has_table, "
                 "image_count")
         .eq("document_id", document["id"])
         .gte("page_number", first)
-        .lte("page_number", last + 1)
+        .lte("page_number", last + (3 if zpso else 1))
         .order("page_number")
         .execute()
         .data
@@ -361,7 +377,13 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     method = "regles"
     raw_materials: list[dict[str, Any]] = []
     raw_rooms: list[dict[str, Any]] = []
-    if ctx.llm is not None and any(t.strip() for _, t in batch_pages):
+    if zpso:
+        # Rapport par ZPSO : une ligne par fiche détaillée, rien d'autre (tableaux de synthèse, listes,
+        # récapitulatifs et bulletins répètent les mêmes matériaux). Une fiche peut finir sur la page suivante.
+        method = "zpso"
+        raw_materials = zpso_rows(texts, first, last)
+        texts = {n: t + "\n" + texts.get(n + 1, "") for n, t in texts.items()}
+    elif ctx.llm is not None and any(t.strip() for _, t in batch_pages):
         info = (
             f"type={document.get('report_type') or 'non précisé'}, "
             f"n° dossier={document.get('dossier_number') or 'non précisé'}, "

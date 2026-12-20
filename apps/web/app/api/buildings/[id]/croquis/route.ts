@@ -54,7 +54,11 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   };
 
   const roomHeaders = ["Pièce / local", "Niveau", "Repère", "Rapport", "Date du rapport", "Page", "Extrait"];
-  const roomRows = ((rooms ?? []) as Room[]).map((r) => {
+  const allRooms = (rooms ?? []) as Room[];
+  const notVisitedRows = allRooms.filter((r) => r.visited === false).map((r) => [
+    r.name, display(r.level), display(r.visit_note), docLabel(r.document_id), r.source_page ? String(r.source_page) : NON_PRECISE,
+  ]);
+  const roomRows = allRooms.filter((r) => r.visited !== false).map((r) => {
     const d = r.document_id ? docMap.get(r.document_id) : undefined;
     return [
       r.name,
@@ -76,7 +80,13 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
     let body: Buffer;
     if (format === "xlsx") {
       body = await simpleWorkbook([
-        { name: "Pièces", headers: roomHeaders, rows: roomRows, widths: [30, 14, 12, 50, 14, 8, 60] },
+        { name: "Pièces visitées", headers: roomHeaders, rows: roomRows, widths: [30, 14, 12, 50, 14, 8, 60] },
+        {
+          name: "Locaux non visités",
+          headers: ["Local", "Niveau", "Motif indiqué", "Rapport", "Page"],
+          rows: notVisitedRows,
+          widths: [30, 14, 60, 50, 8],
+        },
         {
           name: "Croquis",
           headers: ["Fichier image", "Rapport", "Date du rapport", "Page", "Légende"],

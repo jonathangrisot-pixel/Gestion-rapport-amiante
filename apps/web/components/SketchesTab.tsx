@@ -47,10 +47,14 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
     .sort((a, b) => (docs.get(a.document_id)?.report_date ?? "9999").localeCompare(docs.get(b.document_id)?.report_date ?? "9999") || a.page_number - b.page_number),
   [sketches, docFilter, docs]);
   // Sans filtre, une même pièce citée par plusieurs rapports n'apparaît qu'une fois (« Salle M06 » = « SALLE M6 »).
+  // Locaux non visités : listés à part, avec le motif donné par le rapport
+  const notVisited = useMemo(() => rooms.filter((r) => r.visited === false && (!docFilter || r.document_id === docFilter)),
+    [rooms, docFilter]);
   const visibleRooms = useMemo(() => {
-    if (docFilter) return rooms.filter((r) => r.document_id === docFilter).map((r) => ({ room: r, others: 0 }));
+    const visited = rooms.filter((r) => r.visited !== false);
+    if (docFilter) return visited.filter((r) => r.document_id === docFilter).map((r) => ({ room: r, others: 0 }));
     const byKey = new Map<string, { room: Room; others: number }>();
-    for (const r of rooms) {
+    for (const r of visited) {
       const key = roomKey(r.name);
       const seen = byKey.get(key);
       if (seen) seen.others += 1;
@@ -135,7 +139,8 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
       </section>
 
       <section>
-        <h2 className="mb-2 font-semibold">Listing des pièces et repères ({visibleRooms.length})</h2>
+        <h2 className="mb-2 font-semibold">Pièces visitées et repères ({visibleRooms.length})</h2>
+        <p className="mb-2 text-xs text-slate-500">Pièces des lignes de matériaux et de la liste des locaux visités du rapport (« éléments de repérage »).</p>
         {!readOnly && (
           <div className="mb-2 grid gap-2 md:grid-cols-5">
             <input className="input" placeholder="Pièce / local *" value={newRoom.name} onChange={(e) => setNewRoom({ ...newRoom, name: e.target.value })} />
@@ -166,6 +171,29 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section>
+        <h2 className="mb-2 font-semibold">Locaux non visités ({notVisited.length})</h2>
+        {notVisited.length === 0 ? (
+          <p className="text-sm text-slate-500">Aucun local signalé comme non visité dans les rapports.</p>
+        ) : (
+          <div className="overflow-auto rounded border border-amber-200">
+            <table className="table-base">
+              <thead><tr><th>Local</th><th>Motif indiqué</th><th>Rapport</th><th>Page</th></tr></thead>
+              <tbody>
+                {notVisited.map((r) => (
+                  <tr key={r.id}>
+                    <td className="font-medium">{r.name}{r.level ? <span className="block text-xs text-slate-500">{r.level}</span> : null}</td>
+                    <td className="max-w-md text-xs">{display(r.visit_note)}</td>
+                    <td className="text-xs">{docLabel(r.document_id)}</td>
+                    <td>{r.source_page ?? "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {preview && (
