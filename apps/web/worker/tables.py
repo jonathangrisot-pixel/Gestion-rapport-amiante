@@ -44,6 +44,9 @@ SECTION_NONE = re.compile(
 )
 # « ANNEXE 1 - FICHE D'IDENTIFICATION » : la section en cours (liste des matériaux) s'arrête
 SECTION_RESET = re.compile(r"^\s*annexe\s*(?:n[°o]\s*)?(?:[\dIVX]+\b|:)", re.IGNORECASE | re.MULTILINE)
+# Titre numéroté (« 2.2. Obligations réglementaires », « 6.1. Matériaux et produits repérés ») : fin de la section
+# précédente, sauf s'il est lui-même un titre de section reconnu (la position la plus à droite l'emporte)
+SECTION_HEADING = re.compile(r"^\s*\d{1,2}(?:\.\d{1,2}){0,2}\.\s+[A-ZÉÈ][^\n]{2,80}$", re.MULTILINE)
 SECTION_TO_CHECK = re.compile(
     r"(?:mat[ée]riaux|produits)[^\n]{0,40}?(?:susceptibles\s+de\s+contenir|non\s+(?:accessibles|investigu[ée]s|sond[ée]s))"
     r"|(?:mat[ée]riaux|produits)[^\n]{0,40}?(?:en\s+attente|[àa]\s+sonder)",
@@ -67,9 +70,11 @@ COL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("location", re.compile(r"localisation|b[aâ]timent|local|zone|lieu|emplacement|pi[èe]ce", re.IGNORECASE)),
     # « Partie de composant » (Qualiconsult) : précise le composant, ex. « Façade » / « crépi sur ITE »
     ("part", re.compile(r"partie\s+(?:d[ue]\s+)?(?:composant|l['’]\s*ouvrage)", re.IGNORECASE)),
+    # « Partie d'ouvrage » (Bureau Veritas, tableau de conclusion) : c'est le matériau, l'ouvrage le précise
+    ("material", re.compile(r"partie\s+d['’]\s*ouvrage", re.IGNORECASE)),
     ("material", re.compile(r"mat[ée]riau|produit|composant|d[ée]signation|ouvrage|description", re.IGNORECASE)),
     ("criteria", re.compile(r"crit[èe]re|permis\s+de\s+conclure|mode\s+de\s+conclusion|justification|m[ée]thode", re.IGNORECASE)),
-    ("sample_ref", re.compile(r"pr[ée]l[èe]vement|[ée]chantillon|sondage|r[ée]f[ée]rence|r[ée]f\.?\s*(?:action|pr[ée]l)", re.IGNORECASE)),
+    ("sample_ref", re.compile(r"pr[ée]l[èe]vement|\bpr[ée]l\b\.?|[ée]chantillon|sondage|r[ée]f[ée]rence|r[ée]f\.?\s*(?:action|pr[ée]l)", re.IGNORECASE)),
     ("lab_ref", re.compile(r"n[°o]\s*(?:d['’]\s*)?analyses?|analyse\s+n[°o]|labo|visuel\s*\*?\s*n[°o]|marquage", re.IGNORECASE)),
     ("result", re.compile(r"r[ée]sultat|conclusion|amiante|pr[ée]sence|statut", re.IGNORECASE)),
     ("survey_date", re.compile(r"date", re.IGNORECASE)),
@@ -118,7 +123,7 @@ def section_in_text(text: str) -> tuple[str, str] | None:
     # « il n'a pas été repéré de matériaux et produits contenant de l'amiante » : phrase négative, pas un titre positif
     negated = [m.span() for m in SECTION_NONE.finditer(text or "")]
     for status, pattern in (("NON_AMIANTE", SECTION_NEGATIVE), ("NON_AMIANTE", SECTION_NONE), ("AMIANTE", SECTION_POSITIVE), ("A_VERIFIER", SECTION_TO_CHECK),
-                            ("IGNORER", SECTION_IGNORE), ("FIN", SECTION_RESET)):
+                            ("IGNORER", SECTION_IGNORE), ("FIN", SECTION_RESET), ("FIN", SECTION_HEADING)):
         for m in pattern.finditer(text or ""):
             if status == "AMIANTE" and any(a <= m.start() < b for a, b in negated):
                 continue
@@ -146,6 +151,14 @@ def _map_columns(header: list[str]) -> dict[int, str]:
             if name in used:
                 continue
             if pattern.search(text):
+                # « Ouvrage » puis « Matériau / Produit » (Bureau Veritas) : l'ouvrage précise le matériau
+                if (name == "material" and not re.search(r"mat[ée]riau|produit", text, re.IGNORECASE)
+                        and "part" not in used
+                        and any(re.search(r"mat[ée]riau|produit|partie\s+d['’]\s*ouvrage", _clean(h), re.IGNORECASE)
+                                for h in header[idx + 1:])):
+                    mapping[idx] = "part"
+                    used.add("part")
+                    break
                 # « CRITERES AYANT PERMIS DE CONCLURE » ne doit pas être pris pour « résultat/conclusion »
                 if name == "result" and re.search(r"crit[èe]re|permis", text, re.IGNORECASE):
                     continue
@@ -473,9 +486,18 @@ def _split_location(location: str) -> tuple[str | None, str | None]:
     return level, rest
 
 
+_CRITERIA_CODES = {"AN": "ANALYSE", "DC": "DOCUMENT_TECHNIQUE", "MA": "DOCUMENT_TECHNIQUE", "PN": "JUGEMENT_PERSONNEL",
+                   "JP": "JUGEMENT_PERSONNEL"}
+
+
 def _mode_from_criteria(text: str) -> str:
     if not text:
         return "A_VERIFIER"
+    # Codes de la légende (Bureau Veritas) : AN = analyse, DC = document consulté, MA = marquage,
+    # PN = ne contient pas d'amiante par nature
+    code = _clean(text).upper()
+    if code in _CRITERIA_CODES:
+        return _CRITERIA_CODES[code]
     if POST_1997.search(text):
         return "POSTERIEUR_1997"
     if JUDGEMENT.search(text) or re.search(r"connaissance\s+de\s+l['’]\s*op[ée]rateur|jugement|visuel|par\s+nature"
@@ -520,12 +542,21 @@ def rows_to_materials(rows: list[TableRow]) -> list[dict[str, Any]]:
         if mode == "A_VERIFIER":
             uncertain.add("conclusion_mode")
         sample_ref = r.cells.get("sample_ref") or None
+        if sample_ref:
+            # « P13 / P », « P16* / N » : n° du prélèvement, « * » = élément témoin, P/N = positif/négatif
+            flagged = re.fullmatch(r"([A-Z]{0,3}\d{1,4}[A-Z]?(?:_ant)?)\s*\*?\s*(?:/\s*)?([PN])?", sample_ref.strip())
+            if flagged:
+                sample_ref = flagged.group(1)
+            elif sample_ref.strip() in ("/", "-"):
+                sample_ref = None
         renvoi = re.search(r"\b(?:dito|idem)\b", f"{r.cells.get('material', '')} {criteria}", re.IGNORECASE)
         if not sample_ref and not r.sample_column and not renvoi:
             # Pas de colonne de n° : « Résultat d'analyse P3, Résultat d'analyse P5 » donne les prélèvements de la ligne
             own = [re.sub(r"\s+", "", x).upper() for x in _OWN_SAMPLES.findall(criteria)]
             sample_ref = ", ".join(dict.fromkeys(own)) or None
         lab_ref = r.cells.get("lab_ref") or (", ".join(r.lab_numbers) if r.lab_numbers else None)
+        if not (cell_status or r.section_status or sample_ref or lab_ref or criteria or r.annotations or r.struck):
+            continue  # tableau hors section, sans résultat ni n° (fiche de l'immeuble, parties prenantes) : pas un matériau
         if not (sample_ref or lab_ref):
             # N° écrit dans la colonne des critères : « Réf PV : B1_B1 », « Analyse prélèvement E33 15180588 »
             lab_ref = sample_id_in_criteria(criteria)
