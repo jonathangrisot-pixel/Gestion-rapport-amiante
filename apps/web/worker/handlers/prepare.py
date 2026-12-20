@@ -22,13 +22,21 @@ from ..text_utils import (
 log = logging.getLogger(__name__)
 
 META_SCAN_PAGES = 4
+SIGNATURE_SCAN_PAGES = 20  # « Fait à …, le … » : fin de la synthèse, souvent après la page de garde
+# Pied de page « Réf. : DIA-VLL10-2610-011 » seul sur sa ligne
+FOOTER_REFERENCE_PATTERN = re.compile(r"(?:^|\n)\s*R[ée]f\.?\s*:\s*([A-Z][A-Z0-9]*(?:[-_/][A-Z0-9]+)+)\s*(?=\n|$)")
+SIGNATURE_DATE_PATTERN = re.compile(
+    r"\bFait\s+[àa]\s+[^,\n]{2,60},?\s+le\s+(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{4}|\d{1,2}(?:er)?\s+[A-Za-zéûè]+\s+\d{4})",
+    re.IGNORECASE,
+)
 
 
 def _context_excerpt(text: str, start: int, end: int, margin: int = 60) -> str:
     return shorten(text[max(0, start - margin) : min(len(text), end + margin)], 240) or ""
 
 
-def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+def detect_metadata(pages: list[tuple[int, str]], more_pages: list[tuple[int, str]] | None = None
+                    ) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
     """Retourne (valeurs, sources, motifs d'incertitude) à partir des premières pages."""
     values: dict[str, Any] = {}
     sources: dict[str, Any] = {}
@@ -83,7 +91,20 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
                 )
                 break
         else:
-            doubts.append("N° de dossier non trouvé dans les premières pages")
+            # Pied de page « Réf. : X » répété à l'identique sur plusieurs pages
+            refs: dict[str, list[tuple[int, str]]] = {}
+            for number, text in pages:
+                m = FOOTER_REFERENCE_PATTERN.search(text)
+                if m and re.search(r"\d", m.group(1)):
+                    refs.setdefault(m.group(1), []).append((number, _context_excerpt(text, m.start(), m.end())))
+            repeated = [(ref, hits) for ref, hits in refs.items() if len(hits) >= 2]
+            if len(repeated) == 1:
+                ref, hits = repeated[0]
+                values["dossier_number"] = ref
+                sources["dossier_number"] = {"page": hits[0][0], "excerpt": hits[0][1],
+                                             "source": f"pied de page « Réf. : » identique sur {len(hits)} pages"}
+            else:
+                doubts.append("N° de dossier non trouvé dans les premières pages")
 
     for number, text in pages:
         m = REPORT_DATE_PATTERN.search(text)
@@ -120,7 +141,17 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
             }
             doubts.append(f"Date du rapport prise dans l'en-tête des pages ({raw}) : à confirmer")
         else:
-            doubts.append("Date du rapport non trouvée dans les premières pages")
+            # « Fait à <ville>, le jj/mm/aaaa » : date de signature du rapport
+            for number, text in more_pages or pages:
+                m = SIGNATURE_DATE_PATTERN.search(text)
+                if m and parse_date(m.group(1)):
+                    values["report_date_raw"] = m.group(1)
+                    values["report_date"] = parse_date(m.group(1)).isoformat()
+                    sources["report_date"] = {"page": number, "excerpt": _context_excerpt(text, m.start(), m.end()),
+                                              "source": "date de signature « Fait à …, le … »"}
+                    break
+            else:
+                doubts.append("Date du rapport non trouvée dans les premières pages")
 
     return values, sources, doubts
 
@@ -136,11 +167,11 @@ def run_prepare(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
             from ..errors import PermanentError
 
             raise PermanentError("Le PDF ne contient aucune page")
-        pages = [(i + 1, pdf[i].get_text("text", sort=True) or "") for i in range(min(META_SCAN_PAGES, page_count))]
+        more = [(i + 1, pdf[i].get_text("text", sort=True) or "") for i in range(min(SIGNATURE_SCAN_PAGES, page_count))]
     finally:
         pdf.close()
 
-    values, sources, doubts = detect_metadata(pages)
+    values, sources, doubts = detect_metadata(more[:META_SCAN_PAGES], more)
 
     # Ne jamais écraser une valeur saisie ou déjà validée
     update: dict[str, Any] = {"page_count": page_count}

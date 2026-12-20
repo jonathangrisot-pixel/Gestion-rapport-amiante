@@ -12,6 +12,7 @@ exécutée deux fois en parallèle, même si plusieurs onglets appellent cette f
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
@@ -49,6 +50,17 @@ MAX_TASKS_PER_CALL = int(os.getenv("PIPELINE_TICK_MAX_TASKS", "50"))
 
 def _allowed_emails() -> list[str]:
     return [e.strip().lower() for e in (os.getenv("ALLOWED_EMAILS") or "").split(",") if e.strip()]
+
+
+def _cron_authorized(db: Database, value: str | None) -> bool:
+    """Appel de pg_cron (lecture côté serveur) : secret tiré au hasard dans la base, lisible par la clé service seule."""
+    if not value:
+        return False
+    try:
+        rows = db.client.table("pipeline_cron_secret").select("secret").limit(1).execute().data or []
+    except Exception:  # noqa: BLE001 - table absente : pas d'appel serveur possible
+        return False
+    return bool(rows) and len(value) >= 32 and hmac.compare_digest(value, rows[0]["secret"])
 
 
 def _authorize(db: Database, auth_header: str | None) -> tuple[bool, str]:
@@ -115,7 +127,10 @@ class handler(BaseHTTPRequestHandler):
         try:
             settings = load_settings()
             db = Database(settings)
-            ok, info = _authorize(db, self.headers.get("Authorization"))
+            if _cron_authorized(db, self.headers.get("X-Pipeline-Cron")):
+                ok, info = True, "pg_cron"
+            else:
+                ok, info = _authorize(db, self.headers.get("Authorization"))
             if not ok:
                 self._send(401, {"error": info})
                 return
