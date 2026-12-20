@@ -19,6 +19,7 @@ from typing import Any
 
 import pymupdf
 
+from .pdf_utils import reuse_layout_tables
 from .text_utils import JUDGEMENT, POST_1997, TECH_DOC, norm, shorten, strip_accents
 
 log = logging.getLogger(__name__)
@@ -263,10 +264,12 @@ def _template_from(table: Any, header_idx: int, mapping: dict[int, str]) -> Tabl
     return TableTemplate(columns=columns, lab_columns=[kept.index(i) for i in lab_cols if i in kept])
 
 
-def extract_page_tables(page: pymupdf.Page, state: TableState) -> PageTables:
-    """Lit les tableaux d'une page. `state` (section, colonnes) est mis à jour pour la page suivante."""
+def extract_page_tables(page: pymupdf.Page, state: TableState, layout: dict[str, Any] | None = None) -> PageTables:
+    """Lit les tableaux d'une page. `state` (section, colonnes) est mis à jour pour la page suivante.
+    `layout` : zones « tableau » déjà calculées en passe 1 (évite de relancer l'analyse de mise en page)."""
     number = page.number + 1
     result = PageTables(page_number=number, last_section=state.section)
+    reuse_layout_tables(page, layout)
     try:
         found = page.find_tables(strategy="lines_strict")
     except Exception as exc:  # noqa: BLE001

@@ -36,6 +36,7 @@ const RENDER_SCALE = 2.5; // ≈ 180 dpi : bon compromis lisibilité / temps de 
 const MAX_CANVAS_SIDE = 3500;
 const MIN_USEFUL_CONFIDENCE = 40; // mêmes seuils que la passe 1 (worker/handlers/extract.py)
 const MIN_USEFUL_CHARS = 30;
+const MAX_OCR_FAILURES = 3;
 const ACTIVE_JOB_STATUSES = ["queued", "running", "needs_attention"];
 
 type PendingPage = { document_id: string; building_id: string; page_number: number };
@@ -97,6 +98,29 @@ async function findPendingDocument(): Promise<{ documentId: string; pages: Pendi
     if (todo.length > 0) return { documentId, pages: todo };
   }
   return null;
+}
+
+/**
+ * Analyse mise en attente des pages scannées : le dernier traitement s'est arrêté avant le recensement
+ * (passes 2-3 restées « en attente »). Dans ce cas l'analyse doit reprendre même si l'OCR n'a rien lu.
+ */
+async function waitingForOcr(documentId: string): Promise<boolean> {
+  const supabase = getBrowserSupabase();
+  const { data: lastJob } = await supabase
+    .from("jobs")
+    .select("id, status")
+    .eq("document_id", documentId)
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (!lastJob || lastJob.status !== "done") return false;
+  const { count } = await supabase
+    .from("job_passes")
+    .select("id", { head: true, count: "exact" })
+    .eq("job_id", lastJob.id)
+    .gte("pass_number", 2)
+    .eq("status", "pending");
+  return (count ?? 0) > 0;
 }
 
 /** Relance l'analyse si aucune ligne n'a été corrigée à la main depuis la fin du dernier traitement. */
@@ -213,7 +237,7 @@ export function OcrDriver() {
         await loadingTask.destroy();
       }
 
-      if (useful === 0) {
+      if (useful === 0 && !(await waitingForOcr(doc.id))) {
         setStatus({
           kind: "notice",
           text: `Pages scannées de « ${doc.file_name} » : aucun texte lisible par l'OCR, contrôle visuel nécessaire.`,
@@ -224,6 +248,26 @@ export function OcrDriver() {
       setStatus(notice ? { kind: "notice", text: notice } : { kind: "idle" });
     }
 
+    // Échecs répétés de l'OCR sur un rapport en attente : on lance l'analyse sans le texte des scans
+    // (comme avant), pour ne pas bloquer le rapport. Les pages restent signalées « scannées non lues ».
+    const failures = new Map<string, number>();
+    let current: { documentId: string; pages: PendingPage[] } | null = null;
+
+    async function giveUpOcr(documentId: string, pages: PendingPage[]) {
+      const supabase = getBrowserSupabase();
+      const { data: doc } = await supabase.from("documents").select("file_name").eq("id", documentId).single();
+      const { error } = await supabase.from("page_ocr").upsert(
+        pages.map((p) => ({ document_id: p.document_id, building_id: p.building_id, page_number: p.page_number, text: "", confidence: 0, engine: "tesseract.js" })),
+        { onConflict: "document_id,page_number", ignoreDuplicates: true },
+      );
+      if (error) throw new Error(`Enregistrement OCR impossible : ${error.message}`);
+      const notice = await reanalyse(documentId, doc?.file_name ?? "rapport");
+      setStatus({
+        kind: "notice",
+        text: notice ?? `OCR impossible sur « ${doc?.file_name ?? "rapport"} » : analyse lancée sans le texte des pages scannées (à contrôler visuellement).`,
+      });
+    }
+
     async function run() {
       if (stopped) return;
       try {
@@ -232,12 +276,25 @@ export function OcrDriver() {
           if (!lock) return false;
           const next = await findPendingDocument();
           if (!next) return false;
+          current = next;
           await processDocument(next.documentId, next.pages);
+          failures.delete(next.documentId);
+          current = null;
           return true;
         });
         schedule(ran ? 0 : IDLE_CHECK_MS);
       } catch (err) {
         setStatus({ kind: "error", text: err instanceof Error ? err.message : "Erreur OCR" });
+        const failed = current;
+        current = null;
+        if (failed) {
+          const n = (failures.get(failed.documentId) ?? 0) + 1;
+          failures.set(failed.documentId, n);
+          if (n >= MAX_OCR_FAILURES && (await waitingForOcr(failed.documentId).catch(() => false))) {
+            failures.delete(failed.documentId);
+            await giveUpOcr(failed.documentId, failed.pages).catch(() => undefined);
+          }
+        }
         schedule(RETRY_AFTER_ERROR_MS);
       }
     }

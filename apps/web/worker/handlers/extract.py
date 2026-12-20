@@ -118,6 +118,7 @@ def run_extract(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
                     "is_lab_page": analysis.is_lab_page,
                     "is_sketch_candidate": analysis.is_sketch_candidate,
                     "needs_vision": analysis.needs_vision,
+                    "layout_tables": analysis.layout_tables,
                     "extraction_notes": analysis.notes,
                 }
             )

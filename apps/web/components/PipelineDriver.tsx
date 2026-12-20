@@ -5,6 +5,11 @@ import { getBrowserSupabase } from "@/lib/supabase/client";
 
 const IDLE_CHECK_MS = 10_000; // vérification de la file quand rien ne tourne
 const RETRY_AFTER_ERROR_MS = 20_000;
+// Lecteurs en parallèle : chacun appelle la fonction Vercel de son côté. La file SQL (SKIP LOCKED) donne
+// une tâche différente à chacun ; les passes d'un même rapport restent dans l'ordre (la passe suivante
+// n'est planifiée qu'une fois la précédente terminée).
+const PARALLEL_READERS = 3;
+const BUSY_RECHECK_MS = 4_000;
 
 type TickResult = { tasks: number; link_requests: number; more: boolean; error?: string };
 
@@ -37,7 +42,7 @@ async function tick(): Promise<TickResult> {
 /**
  * Fait avancer le traitement des PDF tant que l'application est ouverte : quand la file contient
  * du travail, appelle la fonction Vercel /api/pipeline_tick, qui exécute des lots puis rend la main.
- * Plusieurs onglets peuvent tourner en même temps : la file SQL empêche tout double traitement.
+ * Trois lecteurs tournent en parallèle (et plusieurs onglets peuvent tourner) : la file SQL empêche tout double traitement.
  */
 export function PipelineDriver() {
   const [state, setState] = useState<"idle" | "working" | "error">("idle");
@@ -45,44 +50,69 @@ export function PipelineDriver() {
 
   useEffect(() => {
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const schedule = (ms: number) => {
-      if (!stopped) timer = setTimeout(loop, ms);
+    const timers = new Set<ReturnType<typeof setTimeout>>();
+    // État de chaque lecteur : l'indicateur montre une erreur s'il y en a une, sinon « en cours » si l'un travaille.
+    const states: ("idle" | "working" | "error")[] = Array(PARALLEL_READERS).fill("idle");
+    const messages: (string | null)[] = Array(PARALLEL_READERS).fill(null);
+    const publish = () => {
+      const errorAt = states.indexOf("error");
+      setState(errorAt >= 0 ? "error" : states.includes("working") ? "working" : "idle");
+      setMessage(errorAt >= 0 ? messages[errorAt] : null);
     };
 
-    async function loop() {
-      if (stopped) return;
-      try {
-        if (!(await hasPendingWork())) {
-          setState("idle");
-          setMessage(null);
-          schedule(IDLE_CHECK_MS);
-          return;
-        }
-        setState("working");
-        const result = await tick();
-        if (result.error) {
-          setState("error");
-          setMessage(result.error);
+    function startReader(index: number) {
+      const schedule = (ms: number) => {
+        if (stopped) return;
+        const timer = setTimeout(() => {
+          timers.delete(timer);
+          void loop();
+        }, ms);
+        timers.add(timer);
+      };
+      const set = (s: "idle" | "working" | "error", msg: string | null = null) => {
+        states[index] = s;
+        messages[index] = msg;
+        publish();
+      };
+
+      async function loop() {
+        if (stopped) return;
+        try {
+          if (!(await hasPendingWork())) {
+            set("idle");
+            schedule(IDLE_CHECK_MS);
+            return;
+          }
+          set("working");
+          const result = await tick();
+          if (result.error) {
+            set("error", result.error);
+            schedule(RETRY_AFTER_ERROR_MS);
+            return;
+          }
+          // Du travail a été fait ou le budget de temps est atteint : on relance aussitôt.
+          // Sinon (file vide pour ce lecteur, lots en attente de nouvel essai), on attend avant de revérifier.
+          if (result.more || result.tasks + result.link_requests > 0) {
+            schedule(0);
+          } else {
+            // Rien à prendre pour ce lecteur (les autres ont les tâches en cours) : il revérifie bientôt,
+            // car la passe suivante est planifiée dès que la précédente se termine.
+            schedule(BUSY_RECHECK_MS);
+          }
+        } catch (err) {
+          set("error", err instanceof Error ? err.message : "Erreur réseau");
           schedule(RETRY_AFTER_ERROR_MS);
-          return;
         }
-        setMessage(null);
-        // Du travail a été fait ou le budget de temps est atteint : on relance aussitôt.
-        // Sinon (lots en attente de nouvel essai), on attend avant de revérifier.
-        schedule(result.more || result.tasks + result.link_requests > 0 ? 0 : IDLE_CHECK_MS);
-      } catch (err) {
-        setState("error");
-        setMessage(err instanceof Error ? err.message : "Erreur réseau");
-        schedule(RETRY_AFTER_ERROR_MS);
       }
+
+      // Démarrages décalés : les lecteurs ne réclament pas tous leur première tâche à la même milliseconde
+      schedule(500 + index * 700);
     }
 
-    schedule(500);
+    for (let i = 0; i < PARALLEL_READERS; i++) startReader(i);
     return () => {
       stopped = true;
-      if (timer) clearTimeout(timer);
+      for (const t of timers) clearTimeout(t);
     };
   }, []);
 

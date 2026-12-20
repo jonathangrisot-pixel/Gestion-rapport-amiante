@@ -163,6 +163,19 @@ def _apply_llm_metadata(ctx: WorkerContext, document: dict[str, Any], meta: dict
         document.update(update)
 
 
+def _layout_tables(ctx: WorkerContext, document_id: str, first: int, last: int) -> dict[int, Any]:
+    """Zones « tableau » enregistrées en passe 1, par page (absentes pour un document lu avant ce cache)."""
+    try:
+        rows = (
+            ctx.db.table("document_pages").select("page_number, layout_tables")
+            .eq("document_id", document_id).gte("page_number", first).lte("page_number", last)
+            .execute().data or []
+        )
+    except Exception:  # noqa: BLE001 - colonne absente : calcul normal, résultat identique
+        return {}
+    return {int(r["page_number"]): r.get("layout_tables") for r in rows if r.get("layout_tables")}
+
+
 def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last: int,
                  raw_materials: list[dict[str, Any]], anomalies: list[dict[str, Any]], task: dict[str, Any],
                  skip_pages: set[int] | None = None) -> set[int]:
@@ -180,9 +193,11 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
     try:
         # Les pages précédant le lot donnent la section et les colonnes d'un tableau qui continue
         state = TableState()
-        for number in range(max(1, first - 6), min(last, pdf.page_count) + 1):
+        start = max(1, first - 6)
+        layouts = _layout_tables(ctx, document["id"], start, last)
+        for number in range(start, min(last, pdf.page_count) + 1):
             ctx.keepalive()
-            page_tables = extract_page_tables(pdf[number - 1], state)
+            page_tables = extract_page_tables(pdf[number - 1], state, layouts.get(number))
             if number < first or not page_tables.headers_found:
                 continue
             if skip_pages and number in skip_pages:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import logging
 from dataclasses import dataclass, field
+from typing import Any
 
 import pymupdf
 
@@ -36,11 +37,35 @@ class PageAnalysis:
     is_lab_page: bool = False
     is_sketch_candidate: bool = False
     needs_vision: bool = False
+    # Zones « tableau » trouvées par l'analyse de mise en page (calcul lent) : gardées pour la passe 2
+    layout_tables: dict[str, Any] | None = None
     notes: list[str] = field(default_factory=list)
 
     @property
     def best_text(self) -> str:
         return self.vision_text or self.ocr_text or self.native_text or ""
+
+
+def layout_tables_of(page: pymupdf.Page) -> dict[str, Any]:
+    """Zones « tableau » de l'analyse de mise en page déjà faite sur la page (par find_tables).
+    boxes = None : analyse indisponible (find_tables fait alors une détection complète)."""
+    info = getattr(page, "layout_information", None)
+    if info is None:
+        return {"boxes": None}
+    return {"boxes": [[float(v) for v in b[:4]] for b in info if b[-1] == "table"]}
+
+
+def reuse_layout_tables(page: pymupdf.Page, cached: dict[str, Any] | None) -> None:
+    """Réutilise les zones « tableau » calculées en passe 1 : find_tables ne relance pas le modèle de mise
+    en page (2/3 du temps de lecture) et trouve exactement les mêmes tableaux."""
+    if not isinstance(cached, dict) or "boxes" not in cached:
+        return  # page lue avant ce cache : calcul normal
+    boxes = cached["boxes"]
+    if boxes is None:
+        page.layout_information = None
+    else:
+        page.layout_information = [(*b, "table") for b in boxes]
+    page.get_layout = lambda **_kwargs: None  # type: ignore[method-assign]
 
 
 TABLE_HEADER_HINT = re.compile(r"mat[ée]riau\s+ou\b|localisation[\s\S]{0,120}?pr[ée]cise", re.IGNORECASE)
@@ -69,6 +94,7 @@ def analyse_page(
     try:
         tables = page.find_tables()
         result.has_table = len(tables.tables) > 0
+        result.layout_tables = layout_tables_of(page)
     except Exception as exc:  # noqa: BLE001
         result.notes.append(f"Détection de tableaux impossible : {exc}")
 
