@@ -116,6 +116,7 @@ export const FIELD_LABELS: Record<string, string> = {
   dossier_number: "n° de dossier",
   report_date: "date",
   source_page: "page",
+  amiante_sans_prelevement: "amianté sans prélèvement (interdit en avant-travaux)",
 };
 
 export function display(value: string | null | undefined): string {

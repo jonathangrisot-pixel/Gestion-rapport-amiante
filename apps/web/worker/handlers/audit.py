@@ -719,6 +719,34 @@ def _check_required(audit: Audit, materials: list[dict[str, Any]]) -> None:
                   "il figure dans les rapports de repérage d'origine")
 
 
+# Repérage avant travaux / démolition : « amianté » doit reposer sur un prélèvement analysé.
+# (Dans un DTA, le jugement de l'opérateur suffit.) Le statut écrit par le diagnostiqueur est gardé.
+NO_SAMPLE_FLAG = "amiante_sans_prelevement"
+
+
+def _check_no_sample_before_works(audit: Audit, ctx: WorkerContext, document: dict[str, Any]) -> None:
+    report_type = (ctx.db.get_document(document["id"]) or document).get("report_type")
+    if report_type not in ("RAT", "RAD"):
+        return
+    rows = ctx.db.select(
+        "materials", "id, status, conclusion_mode, uncertain_fields, justification, source_page, source_excerpt",
+        document_id=document["id"], is_active=True,
+    )
+    for m in rows:
+        if m["status"] != "AMIANTE" or m["conclusion_mode"] not in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE"):
+            continue
+        uncertain = list(m.get("uncertain_fields") or [])
+        if NO_SAMPLE_FLAG not in uncertain:
+            uncertain.append(NO_SAMPLE_FLAG)
+            ctx.db.table("materials").update({"uncertain_fields": uncertain}).eq("id", m["id"]).execute()
+        how = (m.get("justification") or "").strip()
+        audit.add("conclusion_non_conforme", "warning",
+                  "Avant travaux : matériau déclaré amianté sans prélèvement"
+                  + (f" (« {shorten(how, 80)} »)" if how else "")
+                  + ". En repérage avant travaux, la présence d'amiante doit être confirmée par analyse : à contrôler",
+                  m.get("source_page"), m.get("source_excerpt"), m["id"])
+
+
 def _check_chronology(audit: Audit, ctx: WorkerContext) -> None:
     building_id = audit.document["building_id"]
     docs = ctx.db.select("documents", "id, file_name, report_type, report_date, dossier_number", building_id=building_id)
@@ -975,6 +1003,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
         document_id=document["id"], is_active=True,
     )
     _check_required(audit, materials)
+    _check_no_sample_before_works(audit, ctx, document)
     ctx.keepalive()
     _check_chronology(audit, ctx)
     duplicates = _find_duplicates(ctx, document)
