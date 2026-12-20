@@ -22,7 +22,7 @@ from .heuristics import PROSE
 from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
 from ..rooms_survey import survey_rooms
-from ..zpso import is_zpso_report
+from ..zpso import is_zpso_report, zpso_numbers_listed
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
@@ -280,6 +280,19 @@ def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
     for i in range(0, len(remove), 100):
         ctx.db.table("rooms").delete().in_("id", remove[i:i + 100]).execute()
     return len(remove)
+
+
+def _check_zpso(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
+    """Rapport par ZPSO : chaque ZPSO de la liste récapitulative doit avoir sa ligne (une par fiche)."""
+    listed = zpso_numbers_listed("\n".join(_page_text(p) for p in pages))
+    read = {int(m.group(1)) for x in materials if (m := re.match(r"ZPSO #(\d+)", x.get("source_excerpt") or ""))}
+    missing = sorted(listed - read)
+    if missing:
+        audit.add("pages_non_traitees", "critical",
+                  f"{len(missing)} ZPSO de la liste sans fiche lue : n° {', '.join(map(str, missing[:40]))}"
+                  + (" …" if len(missing) > 40 else "") + " : à reprendre à la main")
+    else:
+        audit.add("metadonnees", "info", f"Rapport par ZPSO : {len(read)} fiche(s) lue(s), une ligne par ZPSO")
 
 
 def _survey_rooms(audit: Audit, ctx: WorkerContext, document: dict[str, Any], pages: list[dict[str, Any]]) -> None:
@@ -685,7 +698,8 @@ def _ref_in_lab_text(text: str, ref: str) -> bool:
 
 
 def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]],
-               matched: set[str] | None = None, bulletin_pages: set[int] | None = None) -> int:
+               matched: set[str] | None = None, bulletin_pages: set[int] | None = None,
+               zpso: bool = False) -> int:
     matched = matched or set()
     bulletin_pages = bulletin_pages or set()
     lab_pages = [p for p in pages if p["is_lab_page"] and not DTA_PAGE.search(_page_text(p)[:800])]
@@ -740,6 +754,8 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
                 break
 
     for n, t in lab_text.items():
+        if zpso:
+            break  # rapport par ZPSO : chaque fiche cite son échantillon, les PV annexés sont d'anciens rapports
         if n in bulletin_pages:
             continue  # bulletin lu et recoupé par _check_bulletins
         # Seules les lignes de résultat comptent (pas les références de normes ou de décrets)
@@ -1060,12 +1076,15 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
                   "(l'OCR du navigateur les lit tant que l'appli reste ouverte)", unread[0])
 
     ctx.keepalive()
-    _check_pages(audit, pages, materials, _skipped_pages(ctx, document))
+    zpso = is_zpso_report([_page_text(p) for p in pages])
+    if zpso:
+        _check_zpso(audit, pages, materials)
+    else:
+        _check_pages(audit, pages, materials, _skipped_pages(ctx, document))
     _check_refs(audit, materials)
     _dedupe_rooms(ctx, document)
-    _survey_rooms(audit, ctx, document, pages)
     matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
-    completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages)
+    completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages, zpso)
     _merge_same_sample(audit, ctx, document)
     _post_1997_proof(audit, ctx, pages, materials)
     materials = db.select(
@@ -1080,6 +1099,8 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     _check_chronology(audit, ctx)
     duplicates = _find_duplicates(ctx, document)
     sketches = _extract_sketches(audit, ctx, document, pages)
+    # Après les croquis : leurs étiquettes remplacent les pièces du rapport, la liste des locaux s'y ajoute
+    _survey_rooms(audit, ctx, document, pages)
 
     db.table("anomalies").delete().eq("document_id", document["id"]).eq("pass_number", 3).execute()
     ctx.log_anomaly(audit.anomalies)

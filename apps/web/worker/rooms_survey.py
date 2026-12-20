@@ -84,47 +84,63 @@ def _section_lines(lines: list[tuple[int, str]], start: int) -> list[tuple[int, 
     return out
 
 
+def _cells(line: str) -> list[str]:
+    return [re.sub(r"\s+", " ", c).strip() for c in re.split(r"\s{3,}", line) if c.strip()]
+
+
+def _room_name(text: str) -> str:
+    return re.sub(r"^(local|pi[eè]ce|zone)\s*:\s*", "", text, flags=re.I).strip(" ,;.-")
+
+
 def _from_text(pages: dict[int, str]) -> list[SurveyRoom]:
-    lines = [(n, unicodedata.normalize("NFKC", l).strip()) for n, t in sorted(pages.items())
+    # Les colonnes sont séparées par 3 espaces ou plus : on garde la ligne brute pour les découper en cellules
+    lines = [(n, unicodedata.normalize("NFKC", l).rstrip()) for n, t in sorted(pages.items())
              for l in (t or "").splitlines() if l.strip()]
     found: list[SurveyRoom] = []
     for i, (page, line) in enumerate(lines):
         if _VISITED_TEXT.search(line) and not re.search(r"non\s+visit", line, re.I):
-            # « Bâtiment : pièce, pièce, … » sur plusieurs lignes
-            text = " ".join(l for _, l in _section_lines(lines, i))
-            for group in re.split(r"(?<=[\w)])\s+(?=[A-ZÉ][\w\- ]{1,40}\s:\s)", text):
-                level, sep, rooms = group.partition(" : ")
-                if not sep:
-                    continue
+            # « Bâtiment : pièce, pièce, … » : un groupe commence en début de ligne, la suite continue le groupe
+            groups: list[list[str]] = []
+            for _, l in _section_lines(lines, i):
+                flat = re.sub(r"\s+", " ", l).strip()
+                head = re.match(r"^([^,:]{1,40}?)\s*:\s*(.*)$", flat)
+                if head:
+                    groups.append([head.group(1).strip(), head.group(2)])
+                elif groups:
+                    groups[-1][1] += " " + flat
+            for level, rooms in groups:
                 for name in re.split(r",\s*", rooms):
-                    name = name.strip(" ,;.-")
+                    name = re.sub(r"[\s\-]+$", "", name.strip(" ,;."))
                     if name and not _EMPTY.match(name):
-                        found.append(SurveyRoom(shorten(name, 200), level.strip() or None, True, None, page,
-                                                shorten(f"{level.strip()} : {name}", 300)))
+                        found.append(SurveyRoom(shorten(name, 200), level or None, True, None, page,
+                                                shorten(f"{level} : {name}", 300)))
         elif _NOT_VISITED_TEXT.search(line):
-            body = _section_lines(lines, i)
-            # En-têtes « Désignation / Justification » puis paires désignation → justification
-            body = [(p, l) for p, l in body if not re.match(r"^(d[ée]signation|justification|les\s+ouvrages\s+suivants.*)$", l, re.I)]
-            k = 0
-            while k < len(body):
-                p, name = body[k]
-                if _REASON.search(name) or _EMPTY.match(name):
-                    k += 1
+            # Tableau Désignation | Justification : une ligne à deux cellules ouvre un local, les lignes à une
+            # cellule continuent la justification
+            entries: list[list[Any]] = []
+            body = []
+            for p, l in _section_lines(lines, i):
+                cells = [c for c in _cells(l) if not re.match(r"^(d[ée]signation|justification)$", c, re.I)]
+                if cells and not re.match(r"^les\s+ouvrages\s+suivants", cells[0], re.I):
+                    body.append((p, cells))
+            # Sans colonnes repérables (une cellule par ligne) : désignation puis justification, en alternance
+            columns = any(len(c) >= 2 for _, c in body)
+            for p, cells in body:
+                starts = (len(cells) >= 2 and not cells[0][:1].islower()) if columns else (
+                    (not entries or entries[-1][2]) and not cells[0][:1].islower() and not _REASON.search(cells[0])
+                    and (len(cells[0]) <= 40 or re.match(r"^(local|pi[eè]ce|zone)\s*:", cells[0], re.I)))
+                if starts and not columns:
+                    entries.append([p, _room_name(cells[0]), ""])
+                elif starts:
+                    entries.append([p, _room_name(cells[0]), " ".join(cells[1:])])
+                elif entries:
+                    entries[-1][2] += " " + " ".join(cells)
+                elif not _REASON.search(cells[0]):
+                    entries.append([p, _room_name(cells[0]), ""])
+            for p, name, note in entries:
+                if not name or _EMPTY.match(name):
                     continue
-                reason_lines = []
-                k += 1
-                while k < len(body) and (_REASON.search(body[k][1]) or reason_lines):
-                    if not reason_lines and not _REASON.search(body[k][1]):
-                        break
-                    reason_lines.append(body[k][1])
-                    k += 1
-                    if len(reason_lines) >= 8:
-                        break
-                    # la justification continue tant que la ligne ne ressemble pas à un nouveau local court
-                    nxt = body[k][1] if k < len(body) else ""
-                    if nxt and len(nxt) < 25 and not _REASON.search(nxt) and not nxt[:1].islower():
-                        break
-                note = shorten(" ".join(reason_lines), 400) or None
+                note = shorten(note.strip(), 400) or None
                 found.append(SurveyRoom(shorten(name, 200), None, False, note, p, shorten(f"{name} | {note or ''}", 300)))
     return found
 

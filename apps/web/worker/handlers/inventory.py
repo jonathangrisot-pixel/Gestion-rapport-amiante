@@ -303,7 +303,9 @@ def _keep_own_rows(document: dict[str, Any], task: dict[str, Any], rows: list[di
             continue  # bulletin d'analyse : rapproché des lignes en passe 3, jamais lu comme un tableau
         if REPORT_BANNER.search(" ".join(str(row.get(k) or "") for k in ("material", "room", "source_excerpt"))):
             continue  # cartouche d'en-tête répété sur chaque page, lu comme une ligne
-        origin = prior_result(row, document)
+        # Rapport par ZPSO : la fiche du rapport fait foi, même quand elle reprend un PV antérieur (le rapport
+        # d'origine n'est pas forcément importé). S'il l'est, les deux lignes sont regroupées en passe 3.
+        origin = None if row.get("_zpso") else prior_result(row, document)
         if origin:
             prior.append((row, origin))
             continue
