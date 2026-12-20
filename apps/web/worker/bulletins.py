@@ -48,6 +48,11 @@ class Bulletin:
     status: str            # AMIANTE / NON_AMIANTE
     results: list[str] = field(default_factory=list)
     varieties: list[str] = field(default_factory=list)  # Chrysotile, Amosite… (bulletins positifs)
+    index: int = 0         # rang de l'échantillon sur la page (rapports de laboratoire à plusieurs échantillons)
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return (self.page, self.index)
 
     @property
     def fiber_type(self) -> str | None:
@@ -90,6 +95,52 @@ def variety_of(word: str) -> str | None:
     if _similar(w, norm(best)) < 0.8:
         return None
     return "Trémolite" if best in ("tremolite", "trémolite") else best.capitalize()
+
+
+# Rapport de laboratoire à plusieurs échantillons par page (ex. FlashLab) :
+# « 001 / B1 - Peinture + enduit / … / Localisation : … / Absence de fibres d'amiante »
+_MULTI_HINT = re.compile(r"R[ée]f[ée]rence\s+[ée]chantillon\s+client", re.IGNORECASE)
+_MULTI_BLOCK_SORTED = re.compile(
+    r"R[ée]f[ée]rence\s+[ée]chantillon\s+client\s*:\s*([A-Z]{0,3}\s?\d{1,4}[A-Z]?)\s*[-–]\s*([^\n]+)", re.IGNORECASE)
+_MULTI_BLOCK = re.compile(r"(?:^|\n)\s*\d{3}\s*\n\s*([A-Z]{0,3}\s?\d{1,4}[A-Z]?)\s*[-–]\s*([^\n]+)", re.IGNORECASE)
+_MULTI_RESULT = re.compile(r"\b(Pr[ée]sence|Absence|[A-Za-zÀ-ÿ]{5,9})\s+de\s+fibres?\s+d['’]?\s*amiante", re.IGNORECASE)
+
+
+def parse_bulletins(page: int, text: str) -> list[Bulletin]:
+    """Bulletins d'analyse lisibles sur la page (un par échantillon), liste vide sinon."""
+    text = text or ""
+    if _MULTI_HINT.search(text):
+        blocks = list(_MULTI_BLOCK_SORTED.finditer(text)) or list(_MULTI_BLOCK.finditer(text))
+        out: list[Bulletin] = []
+        for i, m in enumerate(blocks):
+            body = text[m.end(): blocks[i + 1].start() if i + 1 < len(blocks) else len(text)]
+            words = [w for w in _MULTI_RESULT.findall(body)]
+            results = [_presence_value(w) for w in words]
+            if not results or any(r is None for r in results):
+                continue  # résultat absent ou illisible : pas de conclusion tirée de ce bloc
+            status = "AMIANTE" if "POSITIF" in results else "NON_AMIANTE"
+            loc = _LOC.search(body)
+            varieties: list[str] = []
+            if status == "AMIANTE":
+                for word in re.split(r"[\s,/+():]+", body):
+                    variety = variety_of(word)
+                    if variety and variety not in varieties:
+                        varieties.append(variety)
+            out.append(Bulletin(page=page, sample_id=re.sub(r"\s+", "", m.group(1)).upper(),
+                                location=_clean(loc.group(1)) if loc else "", nature=_clean(m.group(2)),
+                                status=status, results=results, varieties=varieties, index=i))
+        if out:
+            return out
+    single = parse_bulletin(page, text)
+    return [single] if single else []
+
+
+def _presence_value(word: str) -> str | None:
+    w = re.sub(r"[^A-Z]", "", norm(word).upper())
+    pres, absn = _similar(w, "PRESENCE"), _similar(w, "ABSENCE")
+    if max(pres, absn) >= 0.75 and abs(pres - absn) >= 0.2:
+        return "POSITIF" if pres > absn else "NEGATIF"
+    return None
 
 
 def parse_bulletin(page: int, text: str) -> Bulletin | None:
@@ -201,7 +252,7 @@ def match_bulletins(bulletins: list[Bulletin], materials: list[dict]) -> dict[st
     matches: dict[str, tuple[Bulletin, str]] = {}
     for m in materials:
         hits = [b for sid in sample_ids_of(m) for b in by_id.get(sid, [])]
-        if len({b.page for b in hits}) == 1:
+        if len({b.key for b in hits}) == 1:
             matches[m["id"]] = (hits[0], "numero")
 
     for m in materials:
@@ -209,15 +260,15 @@ def match_bulletins(bulletins: list[Bulletin], materials: list[dict]) -> dict[st
             continue
         cited = {norm_ref(x) for x in _DITO_REF.findall(m.get("source_excerpt") or "")}
         hits = [b for sid in cited for b in by_id.get(sid, [])]
-        if len({b.page for b in hits}) == 1:
+        if len({b.key for b in hits}) == 1:
             matches[m["id"]] = (hits[0], "renvoi")
 
-    used_by_number = {b.page for b, how in matches.values() if how == "numero"}
+    used_by_number = {b.key for b, how in matches.values() if how == "numero"}
     for m in materials:
         if m["id"] in matches or sample_ids_of(m):
             continue  # une ligne numérotée sans bulletin du même n° n'est pas rattachée au hasard
         scored = sorted(
-            ((match_score(b, m), b) for b in bulletins if b.page not in used_by_number),
+            ((match_score(b, m), b) for b in bulletins if b.key not in used_by_number),
             key=lambda sb: sb[0],
             reverse=True,
         )

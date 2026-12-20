@@ -116,12 +116,15 @@ REPORT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("DTA", re.compile(r"dossier\s+technique\s+amiante|\bDTA\b", re.IGNORECASE)),
 ]
 
+# « 14 135 362 » : n° écrit par groupes de chiffres séparés d'une espace
+_DOSSIER_VALUE = r"([A-Z0-9](?:[A-Z0-9\-/_.]|[ \u00a0](?=\d{3}\b)){2,40})"
 DOSSIER_PATTERN = re.compile(
-    r"(?:n[°ºo]\.?|num[ée]ro|r[ée]f[ée]rence|r[ée]f\.?)\s*(?:de\s+|du\s+)?(?:dossier|rapport|mission|affaire)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})",
+    r"(?:n[°ºo]\.?|num[ée]ro|r[ée]f[ée]rence|r[ée]f\.?)\s*(?:de\s+|du\s+)?(?:dossier|rapport|mission|affaire)\s*[:#\-]?\s*"
+    + _DOSSIER_VALUE,
     re.IGNORECASE,
 )
 DOSSIER_PATTERN_2 = re.compile(
-    r"(?:dossier|rapport|mission)\s*(?:n[°ºo]\.?|num[ée]ro)\s*[:#\-]?\s*([A-Z0-9][A-Z0-9\-/_.]{2,40})",
+    r"(?:dossier|rapport|mission)\s*(?:n[°ºo]\.?|num[ée]ro)\s*[:#\-]?\s*" + _DOSSIER_VALUE,
     re.IGNORECASE,
 )
 # En-tête de page des rapports : « Rap. N° : A317214493_1_Ec » (souvent tronqué par la cellule)
@@ -137,7 +140,7 @@ VISITED_PARTS_PATTERN = re.compile(
 )
 HEADER_DATE_PATTERN = re.compile(r"(?:^|\n)\s*Date\s*:\s*(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4})", re.IGNORECASE)
 REPORT_DATE_PATTERN = re.compile(
-    r"(?:date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"
+    r"(?:rapport\s+[ée]tabli\s+le|date\s+(?:du\s+|de\s+l['’]\s*)?(?:rapport|rep[ée]rage|visite|intervention|[ée]mission|r[ée]daction|diagnostic|mission))"
     r"\s*[:\-]?\s*(?:le\s+)?"
     r"(\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}|\d{1,2}(?:er)?\s+[A-Za-zéûè]+\s+\d{4})",
     re.IGNORECASE,
@@ -216,7 +219,7 @@ def lab_score(text: str) -> int:
     """Nombre de mots-clés de laboratoire DIFFÉRENTS (une répétition ne compte qu'une fois)."""
     return len({norm(m.group(0)) for m in LAB_KEYWORDS.finditer(text or "")})
 SKETCH_KEYWORDS = re.compile(
-    r"croquis|plan\s+de\s+rep[ée]rage|plan\s+de\s+localisation|sch[ée]ma\s+de\s+rep[ée]rage|localisation\s+des\s+(?:pr[ée]l[èe]vements|sondages)|\bplan\b",
+    r"croquis|plan\s+de\s+rep[ée]rage|plan\s+de\s+localisation|sch[ée]ma\s+de\s+(?:rep[ée]rage|localisation)|localisation\s+des\s+(?:pr[ée]l[èe]vements|sondages)|\bplan\b",
     re.IGNORECASE,
 )
 

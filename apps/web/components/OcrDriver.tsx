@@ -1,8 +1,25 @@
 "use client";
 
+import { loadPdfJs } from "@/lib/pdfjs";
 import { useEffect, useState } from "react";
 import { getBrowserSupabase } from "@/lib/supabase/client";
 import { BUCKETS, PIPELINE_PASSES, pipelineBatchSize } from "@/lib/pipeline";
+
+/** En dessous de cette confiance OCR, on essaie la page tournée d'un quart de tour. */
+const ROTATION_RETRY_BELOW = 60;
+
+function rotateCanvas(source: HTMLCanvasElement, angle: 90 | 270): HTMLCanvasElement {
+  const out = document.createElement("canvas");
+  out.width = source.height;
+  out.height = source.width;
+  const ctx = out.getContext("2d");
+  if (!ctx) return out;
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate((angle * Math.PI) / 180);
+  ctx.drawImage(source, -source.width / 2, -source.height / 2);
+  return out;
+}
+
 
 /**
  * OCR gratuit des pages scannées, exécuté dans le navigateur (Tesseract.js).
@@ -40,14 +57,6 @@ function getOcrWorker(): Promise<TesseractWorker> {
     });
   }
   return ocrWorker;
-}
-
-async function loadPdfJs() {
-  const pdfjs = await import("pdfjs-dist");
-  if (!pdfjs.GlobalWorkerOptions.workerSrc) {
-    pdfjs.GlobalWorkerOptions.workerSrc = `https://cdn.jsdelivr.net/npm/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-  }
-  return pdfjs;
 }
 
 /** Pages scannées non lues, sans lecture OCR enregistrée, de documents dont le traitement est terminé. */
@@ -167,6 +176,20 @@ export function OcrDriver() {
             const result = await worker.recognize(canvas);
             text = (result.data.text ?? "").trim();
             confidence = Math.max(0, Math.min(100, result.data.confidence ?? 0));
+            if (confidence < ROTATION_RETRY_BELOW) {
+              // Bulletins scannés de travers (souvent tournés d'un quart de tour) : on retente à 90° et 270°.
+              for (const angle of [90, 270] as const) {
+                const turned = rotateCanvas(canvas, angle);
+                const retry = await worker.recognize(turned);
+                const c = Math.max(0, Math.min(100, retry.data.confidence ?? 0));
+                turned.width = 0;
+                turned.height = 0;
+                if (c > confidence + 5) {
+                  confidence = c;
+                  text = (retry.data.text ?? "").trim();
+                }
+              }
+            }
             page.cleanup();
             canvas.width = 0;
             canvas.height = 0;

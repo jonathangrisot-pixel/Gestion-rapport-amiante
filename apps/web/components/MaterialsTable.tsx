@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { MODE_LABELS, NON_PRECISE, REPORT_TYPE_LABELS, STATUS_LABELS, display, formatDate } from "@/lib/labels";
+import { FIELD_LABELS, MODE_LABELS, NON_PRECISE, REPORT_TYPE_LABELS, STATUS_LABELS, display, formatDate } from "@/lib/labels";
+import { PageViewer, type PageTarget } from "@/components/PageViewer";
 import { getBrowserSupabase } from "@/lib/supabase/client";
 import type { ConclusionMode, DocumentRow, Material, MaterialStatus } from "@/lib/types";
 
@@ -29,21 +30,56 @@ const TEXT_FIELDS: { key: keyof Editable; label: string }[] = [
   { key: "dossier_number", label: "N° de dossier" },
 ];
 
+/** Champs dont le doute n'empêche pas d'utiliser la ligne (le type de matériau est indicatif). */
+const MINOR_FIELDS = new Set(["material_type"]);
+/** Champs tranchés par un bulletin d'analyse rattaché. */
+const BULLETIN_FIELDS = new Set(["sample_ref", "lab_ref", "status", "conclusion_mode", "fiber_type"]);
+
+function bulletinPage(m: Material): number | null {
+  const match = /^Bulletin.*?p\.\s*(\d+)/i.exec(m.justification_ref ?? "");
+  return match ? Number(match[1]) : null;
+}
+
+/** Doutes réels restant sur la ligne, une fois écartés les champs mineurs et ceux confirmés par bulletin. */
+function realDoubts(m: Material): string[] {
+  const confirmed = bulletinPage(m) !== null;
+  return m.uncertain_fields.filter((f) => {
+    if (MINOR_FIELDS.has(f)) return false;
+    if (confirmed && BULLETIN_FIELDS.has(f)) return false;
+    if (f === "fiber_type" && m.status !== "AMIANTE") return false;
+    // Un jugement personnel ou un document n'a pas de prélèvement : ce n'est pas un doute.
+    if ((f === "sample_ref" || f === "lab_ref") && m.conclusion_mode !== "ANALYSE") return false;
+    // Un seul des deux numéros suffit à retrouver l'échantillon.
+    if (f === "sample_ref" && m.lab_ref) return false;
+    if (f === "lab_ref" && m.sample_ref) return false;
+    // Pas de nom de pièce mais une localisation (ex. façades) : la ligne reste identifiable.
+    if (f === "room" && m.location) return false;
+    return true;
+  });
+}
+
+function needsCheck(m: Material): boolean {
+  return m.is_active && (m.status === "A_VERIFIER" || realDoubts(m).length > 0);
+}
+
+
 export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; readOnly: boolean }) {
   const supabase = getBrowserSupabase();
   const [materials, setMaterials] = useState<Material[]>([]);
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [view, setView] = useState<"check" | "all" | null>(null);
   const [status, setStatus] = useState<"" | MaterialStatus>("");
   const [mode, setMode] = useState<"" | ConclusionMode>("");
   const [doc, setDoc] = useState("");
   const [query, setQuery] = useState("");
-  const [onlyUncertain, setOnlyUncertain] = useState(false);
   const [showInactive, setShowInactive] = useState(false);
+  const [showFilters, setShowFilters] = useState(false);
   const [editing, setEditing] = useState<Material | null>(null);
   const [draft, setDraft] = useState<Editable | null>(null);
   const [creatingFor, setCreatingFor] = useState<string>("");
+  const [viewer, setViewer] = useState<PageTarget | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -58,6 +94,7 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
     const { data: docs } = await supabase.from("documents").select("*").eq("building_id", buildingId);
     setMaterials(all);
     setDocuments((docs ?? []) as DocumentRow[]);
+    setView((v) => v ?? (all.some(needsCheck) ? "check" : "all"));
     setLoading(false);
   }, [supabase, buildingId]);
 
@@ -65,14 +102,16 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
 
   const docMap = useMemo(() => new Map(documents.map((d) => [d.id, d])), [documents]);
 
+  const toCheck = useMemo(() => materials.filter(needsCheck), [materials]);
+
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return materials
-      .filter((m) => (showInactive ? true : m.is_active))
+    const base = view === "check" ? toCheck : materials;
+    return base
+      .filter((m) => (showInactive && view !== "check" ? true : m.is_active))
       .filter((m) => !status || m.status === status)
       .filter((m) => !mode || m.conclusion_mode === mode)
       .filter((m) => !doc || m.document_id === doc)
-      .filter((m) => !onlyUncertain || m.uncertain_fields.length > 0 || m.status === "A_VERIFIER")
       .filter((m) =>
         !q ||
         [m.material, m.room, m.location, m.sample_ref, m.lab_ref, m.justification, m.dossier_number]
@@ -81,9 +120,10 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
       .sort((a, b) => {
         const da = a.report_date ?? "9999", db = b.report_date ?? "9999";
         if (da !== db) return da < db ? -1 : 1;
+        if (a.document_id !== b.document_id) return a.document_id < b.document_id ? -1 : 1;
         return (a.source_page ?? 0) - (b.source_page ?? 0);
       });
-  }, [materials, status, mode, doc, query, onlyUncertain, showInactive]);
+  }, [materials, toCheck, view, status, mode, doc, query, showInactive]);
 
   const counts = useMemo(() => {
     const active = materials.filter((m) => m.is_active);
@@ -91,7 +131,7 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
       total: active.length,
       AMIANTE: active.filter((m) => m.status === "AMIANTE").length,
       NON_AMIANTE: active.filter((m) => m.status === "NON_AMIANTE").length,
-      A_VERIFIER: active.filter((m) => m.status === "A_VERIFIER").length,
+      bulletin: active.filter((m) => bulletinPage(m) !== null).length,
     };
   }, [materials]);
 
@@ -133,50 +173,86 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
     await load();
   }
 
+  async function markChecked(m: Material) {
+    const { error: err } = await supabase.from("materials").update({ uncertain_fields: [] }).eq("id", m.id);
+    if (err) { setError(err.message); return; }
+    setMaterials((list) => list.map((x) => (x.id === m.id ? { ...x, uncertain_fields: [] } : x)));
+  }
+
   async function toggleActive(m: Material) {
     const { error: err } = await supabase.from("materials").update({ is_active: !m.is_active }).eq("id", m.id);
     if (err) setError(err.message);
     await load();
   }
 
-  async function openSource(m: Material) {
+  function openPage(m: Material, page?: number | null) {
     const d = docMap.get(m.document_id);
-    if (!d) return;
-    const { data, error: err } = await supabase.storage.from("pdfs").createSignedUrl(d.storage_path, 600);
-    if (err || !data) { setError(err?.message ?? "Lien indisponible"); return; }
-    window.open(`${data.signedUrl}#page=${m.source_page ?? 1}`, "_blank", "noopener");
+    if (!d) { setError("Rapport source introuvable"); return; }
+    setViewer({
+      storagePath: d.storage_path,
+      fileName: d.file_name,
+      title: [m.material, m.room].filter(Boolean).join(" — ") || NON_PRECISE,
+      page: page ?? m.source_page ?? 1,
+      excerpt: m.source_excerpt,
+      bulletinPage: bulletinPage(m),
+    });
   }
+
+  const tab = (active: boolean) =>
+    `rounded-md px-3 py-1.5 text-sm font-medium ${active ? "bg-brand-700 text-white" : "bg-slate-100 text-slate-700 hover:bg-slate-200"}`;
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap gap-3 text-sm">
-        <span className="rounded bg-slate-100 px-2 py-1">{counts.total} matériau(x) actifs</span>
-        <span className={`rounded px-2 py-1 ${STATUS_STYLE.AMIANTE}`}>{counts.AMIANTE} amianté(s)</span>
-        <span className={`rounded px-2 py-1 ${STATUS_STYLE.NON_AMIANTE}`}>{counts.NON_AMIANTE} non amianté(s)</span>
-        <span className={`rounded px-2 py-1 ${STATUS_STYLE.A_VERIFIER}`}>{counts.A_VERIFIER} à vérifier</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className={tab(view === "check")} onClick={() => setView("check")}>
+          À contrôler ({toCheck.length})
+        </button>
+        <button type="button" className={tab(view === "all")} onClick={() => setView("all")}>
+          Tous les matériaux ({counts.total})
+        </button>
+        <span className="ml-auto flex flex-wrap gap-2 text-xs">
+          <span className={`rounded px-2 py-1 ${STATUS_STYLE.AMIANTE}`}>{counts.AMIANTE} amianté(s)</span>
+          <span className={`rounded px-2 py-1 ${STATUS_STYLE.NON_AMIANTE}`}>{counts.NON_AMIANTE} non amianté(s)</span>
+          <span className="rounded bg-sky-50 px-2 py-1 text-sky-800">{counts.bulletin} confirmé(s) par bulletin</span>
+        </span>
       </div>
 
-      <div className="grid gap-2 md:grid-cols-6">
-        <input className="input md:col-span-2" placeholder="Rechercher (matériau, pièce, n°…)" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <select className="input" value={status} onChange={(e) => setStatus(e.target.value as MaterialStatus | "")}>
-          <option value="">Tous statuts</option>
-          {(Object.keys(STATUS_LABELS) as MaterialStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABELS[s]}</option>)}
-        </select>
-        <select className="input" value={mode} onChange={(e) => setMode(e.target.value as ConclusionMode | "")}>
-          <option value="">Tous modes</option>
-          {(Object.keys(MODE_LABELS) as ConclusionMode[]).map((s) => <option key={s} value={s}>{MODE_LABELS[s]}</option>)}
-        </select>
-        <select className="input" value={doc} onChange={(e) => setDoc(e.target.value)}>
-          <option value="">Tous les rapports</option>
-          {documents.map((d) => <option key={d.id} value={d.id}>{d.file_name}</option>)}
-        </select>
-        <div className="flex flex-col justify-center text-xs">
-          <label><input type="checkbox" checked={onlyUncertain} onChange={(e) => setOnlyUncertain(e.target.checked)} /> Seulement à vérifier</label>
-          <label><input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.target.checked)} /> Afficher les écartés</label>
+      {view === "check" && (
+        <p className="rounded-md bg-amber-50 p-3 text-sm text-amber-900">
+          {toCheck.length === 0
+            ? "Rien à contrôler : chaque matériau a un résultat lu clairement."
+            : "Ces lignes ont un doute réel (résultat, pièce ou numéro). Cliquez sur « Voir la page » pour afficher uniquement la page du rapport, puis « C'est bon » ou « Corriger »."}
+        </p>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <input className="input max-w-md flex-1" placeholder="Rechercher (matériau, pièce, n° de prélèvement…)" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <button type="button" className="btn-ghost text-sm" onClick={() => setShowFilters((v) => !v)}>
+          {showFilters ? "Masquer les filtres" : "Plus de filtres"}
+        </button>
+      </div>
+
+      {showFilters && (
+        <div className="grid gap-2 md:grid-cols-4">
+          <select className="input" value={status} onChange={(e) => setStatus(e.target.value as MaterialStatus | "")}>
+            <option value="">Tous résultats</option>
+            {(Object.keys(STATUS_LABELS) as MaterialStatus[]).map((s) => <option key={s} value={s}>{STATUS_LABELS[s]}</option>)}
+          </select>
+          <select className="input" value={mode} onChange={(e) => setMode(e.target.value as ConclusionMode | "")}>
+            <option value="">Tous modes</option>
+            {(Object.keys(MODE_LABELS) as ConclusionMode[]).map((s) => <option key={s} value={s}>{MODE_LABELS[s]}</option>)}
+          </select>
+          <select className="input" value={doc} onChange={(e) => setDoc(e.target.value)}>
+            <option value="">Tous les rapports</option>
+            {documents.map((d) => <option key={d.id} value={d.id}>{d.file_name}</option>)}
+          </select>
+          <label className="flex items-center gap-1 text-xs">
+            <input type="checkbox" checked={showInactive} onChange={(e) => setShowInactive(e.target.checked)} /> Afficher les lignes écartées ou regroupées
+          </label>
         </div>
-      </div>
+      )}
 
-      {!readOnly && documents.length > 0 && (
+      {!readOnly && documents.length > 0 && showFilters && (
         <div className="flex items-center gap-2 text-sm">
           <select className="input max-w-sm" value={creatingFor} onChange={(e) => setCreatingFor(e.target.value)}>
             <option value="">Ajouter une ligne manuelle depuis le rapport…</option>
@@ -196,38 +272,58 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
           <table className="table-base">
             <thead>
               <tr>
-                <th>Matériau / produit</th><th>Emplacement</th><th>Statut</th><th>Mode</th>
-                <th>Analyse / justification</th><th>Dossier</th><th>Date</th><th>Rapport</th><th>Page</th><th></th>
+                <th>Résultat</th><th>Matériau et pièce</th><th>Prélèvement</th><th>Preuve</th><th>Rapport</th><th></th>
               </tr>
             </thead>
             <tbody>
               {rows.map((m) => {
                 const d = docMap.get(m.document_id);
+                const doubts = realDoubts(m);
+                const bp = bulletinPage(m);
+                const flagged = needsCheck(m);
                 return (
-                  <tr key={m.id} className={m.is_active ? undefined : "opacity-50"}>
-                    <td className="max-w-xs">
-                      <span className={m.material === NON_PRECISE ? "text-amber-700" : ""}>{m.material}</span>
-                      {m.material_type && <span className="block text-xs text-slate-500">{m.material_type}</span>}
-                      {m.uncertain_fields.length > 0 && <span className="block text-xs text-amber-700">À vérifier : {m.uncertain_fields.join(", ")}</span>}
-                      {!m.is_active && <span className="block text-xs text-slate-500">{m.merged_into ? "Fusionné" : "Écarté (doublon)"}</span>}
+                  <tr key={m.id} className={`${m.is_active ? "" : "opacity-50"} ${flagged ? "border-l-4 border-l-amber-400" : ""}`}>
+                    <td className="whitespace-nowrap">
+                      <span className={`rounded px-1.5 py-0.5 text-xs font-medium ${STATUS_STYLE[m.status]}`}>{STATUS_LABELS[m.status]}</span>
+                      {m.status === "AMIANTE" && m.fiber_type && <span className="mt-1 block text-xs text-slate-500">{m.fiber_type}</span>}
                     </td>
-                    <td>{display([m.room, m.location].filter(Boolean).join(" — "))}</td>
-                    <td><span className={`rounded px-1.5 py-0.5 text-xs ${STATUS_STYLE[m.status]}`}>{STATUS_LABELS[m.status]}</span></td>
-                    <td>{MODE_LABELS[m.conclusion_mode]}</td>
+                    <td className="max-w-sm">
+                      <span className={`font-medium ${m.material === NON_PRECISE ? "text-amber-700" : ""}`}>{m.material}</span>
+                      <span className="block text-xs text-slate-600">{display([m.room, m.location].filter(Boolean).join(" — "))}</span>
+                      {flagged && (
+                        <span className="mt-1 block text-xs font-medium text-amber-700">
+                          À contrôler : {m.status === "A_VERIFIER" && !doubts.includes("status") ? ["résultat", ...doubts.map((f) => FIELD_LABELS[f] ?? f)].join(", ") : doubts.map((f) => FIELD_LABELS[f] ?? f).join(", ")}
+                        </span>
+                      )}
+                      {!m.is_active && <span className="block text-xs text-slate-500">{m.merged_into ? "Regroupé avec une autre ligne (même prélèvement)" : "Écarté"}</span>}
+                    </td>
+                    <td className="whitespace-nowrap text-sm">
+                      {m.sample_ref || m.lab_ref ? <span className="font-mono">{m.sample_ref ?? m.lab_ref}</span> : <span className="text-xs text-slate-400">—</span>}
+                      {m.sample_ref && m.lab_ref && <span className="block text-xs text-slate-500">Labo {m.lab_ref}</span>}
+                    </td>
                     <td className="max-w-xs text-xs">
-                      {m.conclusion_mode === "ANALYSE"
-                        ? display([m.sample_ref && `Prél. ${m.sample_ref}`, m.lab_ref && `Labo ${m.lab_ref}`].filter(Boolean).join(" / "))
-                        : display([m.justification, m.justification_ref].filter(Boolean).join(" — "))}
+                      {bp !== null ? (
+                        <button type="button" className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800 hover:underline" onClick={() => openPage(m, bp)}>
+                          ✓ Bulletin p. {bp}
+                        </button>
+                      ) : m.conclusion_mode === "ANALYSE" ? (
+                        <span>Tableau du rapport</span>
+                      ) : (
+                        <span>{MODE_LABELS[m.conclusion_mode]}{m.justification ? ` — ${m.justification}` : ""}</span>
+                      )}
                     </td>
-                    <td>{display(m.dossier_number ?? d?.dossier_number)}</td>
-                    <td className="whitespace-nowrap">{formatDate(m.report_date ?? d?.report_date)}</td>
-                    <td className="max-w-[12rem] truncate text-xs" title={d?.file_name}>{d ? REPORT_TYPE_LABELS[d.report_type] : NON_PRECISE}<br />{d?.file_name}</td>
-                    <td>
-                      <button type="button" className="text-brand-700 hover:underline" title={m.source_excerpt ?? ""} onClick={() => void openSource(m)}>
-                        {m.source_page ?? "?"}
-                      </button>
+                    <td className="max-w-[14rem] text-xs" title={d?.file_name}>
+                      <span className="font-medium">{d ? REPORT_TYPE_LABELS[d.report_type] : NON_PRECISE}</span>
+                      {" "}{formatDate(m.report_date ?? d?.report_date)}
+                      <span className="block text-slate-500">Dossier {display(m.dossier_number ?? d?.dossier_number)}</span>
                     </td>
                     <td className="whitespace-nowrap text-right">
+                      <button className="btn-secondary text-xs" type="button" title="Afficher seulement la page du rapport" onClick={() => openPage(m)}>
+                        👁 Voir la page {m.source_page ?? "?"}
+                      </button>
+                      {!readOnly && flagged && m.status !== "A_VERIFIER" && (
+                        <button className="btn-ghost text-xs text-emerald-700" type="button" onClick={() => void markChecked(m)}>C&apos;est bon</button>
+                      )}
                       {!readOnly && <button className="btn-ghost text-xs" type="button" onClick={() => openEditor(m)}>Corriger</button>}
                       {!readOnly && <button className="btn-ghost text-xs" type="button" onClick={() => void toggleActive(m)}>{m.is_active ? "Écarter" : "Réactiver"}</button>}
                     </td>
@@ -236,10 +332,11 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
               })}
             </tbody>
           </table>
-          {rows.length === 0 && <p className="p-6 text-center text-sm text-slate-500">Aucun matériau.</p>}
+          {rows.length === 0 && <p className="p-6 text-center text-sm text-slate-500">{view === "check" ? "Rien à contrôler." : "Aucun matériau."}</p>}
         </div>
       )}
 
+      {viewer && <PageViewer target={viewer} onClose={() => setViewer(null)} />}
       {draft && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true">
           <div className="card max-h-[90vh] w-full max-w-2xl space-y-3 overflow-auto">

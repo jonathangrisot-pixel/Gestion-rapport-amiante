@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from ..context import WorkerContext
@@ -68,7 +69,7 @@ def detect_metadata(pages: list[tuple[int, str]]) -> tuple[dict[str, Any], dict[
     else:
         for number, text in pages:
             m = HEADER_REPORT_NUMBER_PATTERN.search(text)
-            if m:
+            if m and not re.fullmatch(r"\d{1,3}\s*/\s*\d{1,3}", m.group(1).strip(" .-")):  # « Rap. n° : 1/1 »
                 values["dossier_number"] = m.group(1).strip(" .-/")
                 sources["dossier_number"] = {
                     "page": number,

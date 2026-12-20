@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import date
 from typing import Any
 
@@ -18,7 +19,7 @@ from ..text_utils import (
     text_contains,
 )
 from ..pdf_utils import open_pdf
-from ..tables import TableState, extract_page_tables, rows_to_materials
+from ..tables import TableState, cited_report, extract_page_tables, rows_to_materials
 from . import heuristics
 
 log = logging.getLogger(__name__)
@@ -163,11 +164,13 @@ def _apply_llm_metadata(ctx: WorkerContext, document: dict[str, Any], meta: dict
 
 
 def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last: int,
-                 raw_materials: list[dict[str, Any]], anomalies: list[dict[str, Any]], task: dict[str, Any]) -> set[int]:
+                 raw_materials: list[dict[str, Any]], anomalies: list[dict[str, Any]], task: dict[str, Any],
+                 skip_pages: set[int] | None = None) -> set[int]:
     """Lit les tableaux de synthèse du lot dans le PDF. Retourne les pages où un tableau a été reconnu."""
     db = ctx.db
     table_pages: set[int] = set()
     skipped_prior: list[str] = []
+    skipped_rows: list[dict[str, Any]] = []
     try:
         pdf = open_pdf(db.cached_pdf(document))
     except Exception as exc:  # noqa: BLE001 - lecture ligne à ligne en repli
@@ -182,6 +185,8 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
             page_tables = extract_page_tables(pdf[number - 1], state)
             if number < first or not page_tables.headers_found:
                 continue
+            if skip_pages and number in skip_pages:
+                continue  # bulletin d'analyse ou plan : ni matériau ni annotation à en tirer
             table_pages.add(number)
             for m in rows_to_materials(page_tables.rows):
                 annotations, struck = m.pop("_annotations", []), m.pop("_struck", False)
@@ -189,6 +194,7 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
                 survey_raw = m.pop("_survey_date", None)
                 if _earlier_survey_in_dta(document, survey_raw):
                     skipped_prior.append(survey_raw)
+                    skipped_rows.append(m)
                     continue
                 m["_verified_fields"] = ["lab_ref", "sample_ref"]
                 raw_materials.append(m)
@@ -205,7 +211,7 @@ def _read_tables(ctx: WorkerContext, document: dict[str, Any], first: int, last:
         anomalies.append(_anomaly(
             document, task, first, "reprise_dta", "info",
             f"{len(skipped_prior)} ligne(s) du DTA reprises de repérages antérieurs ({dates}) non importées : "
-            "elles proviennent des rapports d'origine, à importer eux-mêmes si besoin", None))
+            "elles proviennent des rapports d'origine, à importer eux-mêmes si besoin", skipped_pages(skipped_rows)))
     return table_pages
 
 
@@ -227,6 +233,82 @@ def _earlier_survey_in_dta(document: dict[str, Any], survey_raw: str | None) -> 
     return (report - survey).days > DTA_OWN_SURVEY_MARGIN_DAYS
 
 
+# Résultat repris d'un autre rapport : « d'après rapport SOCOTEC », « Analyse rapport 15180588 »,
+# « Zone homogène d'après 2 analyses d'un précédent rapport », « prélèvement antérieur »
+PRIOR_RESULT = re.compile(
+    r"d['’]\s*apr[èe]s\s+(?:le\s+|un\s+|les\s+|des\s+)?(?:\d+\s+analyses?\s+d['’]\s*un\s+)?"
+    r"(?:pr[ée]c[ée]dent\s+)?(?:rapport|document|dta|diagnostic|rep[ée]rage)"
+    r"|pr[ée]c[ée]dent\s+rapport|rapport\s+pr[ée]c[ée]dent|ant[ée]rieure?s?\b|\banalyse\s+rapport\b",
+    re.IGNORECASE,
+)
+# Pages d'un DTA joint en annexe d'un rapport de repérage
+DTA_PAGE = re.compile(r"dossier\s+technique\s+amiante", re.IGNORECASE)
+
+
+def prior_result(row: dict[str, Any], document: dict[str, Any]) -> str | None:
+    """Rapport d'origine d'un résultat repris d'un autre rapport, sinon None (résultat propre au rapport)."""
+    text = row.get("justification") or ""
+    cited = row.get("_cited_report") or cited_report(text)
+    own = re.sub(r"\D", "", document.get("dossier_number") or "")
+    if cited and not (own and (cited in own or own in cited)):
+        return f"rapport {cited}"
+    m = PRIOR_RESULT.search(text)
+    if m:
+        return shorten(text, 80)
+    return None
+
+
+def _keep_own_rows(document: dict[str, Any], task: dict[str, Any], rows: list[dict[str, Any]], lab_pages: set[int],
+                   batch_pages: list[tuple[int, str]], anomalies: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ne garde que les matériaux conclus par ce rapport : ni les lignes reprises d'autres rapports, ni les
+    lignes d'un DTA sans analyse ni jugement, ni les lignes lues sur un bulletin d'analyse (traité à part)."""
+    dta_pages = {n for n, t in batch_pages if DTA_PAGE.search((t or "")[:800])}
+    is_dta = document.get("report_type") == "DTA"
+    kept: list[dict[str, Any]] = []
+    prior: list[tuple[dict[str, Any], str]] = []
+    dta_rows: list[dict[str, Any]] = []
+    for row in rows:
+        page = row.get("source_page")
+        if page in lab_pages:
+            continue  # bulletin d'analyse : rapproché des lignes en passe 3, jamais lu comme un tableau
+        origin = prior_result(row, document)
+        if origin:
+            prior.append((row, origin))
+            continue
+        if (is_dta or page in dta_pages) and row.get("conclusion_mode") not in ("ANALYSE", "JUGEMENT_PERSONNEL"):
+            dta_rows.append(row)
+            continue
+        kept.append(row)
+
+    def listing(items: list[dict[str, Any]]) -> str:
+        return " ; ".join(
+            f"p. {r.get('source_page')} {shorten(' '.join(v for v in (r.get('room'), r.get('material')) if v), 70)}"
+            for r in items[:40]) + (" …" if len(items) > 40 else "")
+
+    if prior:
+        origins = sorted({o for _, o in prior if o.startswith("rapport ")})
+        anomalies.append(_anomaly(
+            document, task, prior[0][0].get("source_page"), "reprise_rapport", "info",
+            f"{len(prior)} ligne(s) reprise(s) d'autres rapports"
+            + (f" ({', '.join(origins)})" if origins else "")
+            + " non importées : le matériau vient du rapport d'origine, à importer lui-même : "
+            + listing([r for r, _ in prior]), skipped_pages([r for r, _ in prior])))
+    if dta_rows:
+        anomalies.append(_anomaly(
+            document, task, dta_rows[0].get("source_page"), "reprise_dta", "info",
+            f"{len(dta_rows)} ligne(s) de DTA sans analyse ni jugement personnel non importées "
+            "(le DTA récapitule les repérages d'origine) : " + listing(dta_rows), skipped_pages(dta_rows)))
+    return kept
+
+
+SKIPPED_PAGES_PREFIX = "Pages des lignes non importées : "
+
+
+def skipped_pages(rows: list[dict[str, Any]]) -> str:
+    pages = sorted({r.get("source_page") for r in rows if isinstance(r.get("source_page"), int)})
+    return SKIPPED_PAGES_PREFIX + ", ".join(map(str, pages))
+
+
 def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     db = ctx.db
     document = db.get_document(task["document_id"])
@@ -234,7 +316,8 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
 
     page_rows = (
         db.table("document_pages")
-        .select("page_number, native_text, ocr_text, vision_text, text_source, is_lab_page, has_table, image_count")
+        .select("page_number, native_text, ocr_text, vision_text, text_source, is_lab_page, is_sketch_candidate, has_table, "
+                "image_count")
         .eq("document_id", document["id"])
         .gte("page_number", first)
         .lte("page_number", last + 1)
@@ -247,6 +330,7 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     lab_pages = {r["page_number"] for r in page_rows if r["is_lab_page"]}
     ocr_pages = {r["page_number"] for r in page_rows if r.get("text_source") == "ocr"}
     image_counts = {r["page_number"]: r.get("image_count") or 0 for r in page_rows}
+    sketch_pages = {r["page_number"] for r in page_rows if r.get("is_sketch_candidate")}
     batch_pages = [(n, texts.get(n, "")) for n in range(first, last + 1)]
     context_pages = [(n, t) for n, t in texts.items() if n > last]
     batch_text = "\n".join(t for _, t in batch_pages) + "\n" + "\n".join(t for _, t in context_pages)
@@ -284,14 +368,15 @@ def run_inventory(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
             method = "regles"
 
     if method == "regles":
-        table_pages = _read_tables(ctx, document, first, last, raw_materials, anomalies, task)
+        table_pages = _read_tables(ctx, document, first, last, raw_materials, anomalies, task, lab_pages | sketch_pages)
         for number, text in batch_pages:
             if number in table_pages:
                 continue  # page lue cellule par cellule : pas de lecture ligne à ligne en double
-            if heuristics.is_illustration_page(text, image_counts.get(number, 0)):
-                continue  # album photo / fiche : illustre des matériaux déjà recensés
+            if heuristics.is_illustration_page(text, image_counts.get(number, 0)) or number in sketch_pages:
+                continue  # album photo, fiche, plan : illustre des matériaux déjà recensés
             raw_materials.extend(heuristics.extract_rows(number, text, number in lab_pages))
 
+    raw_materials = _keep_own_rows(document, task, raw_materials, lab_pages, batch_pages, anomalies)
     ctx.keepalive()
     materials = [
         m for m in (validate_material(r, texts, batch_text, document, task, anomalies) for r in raw_materials) if m

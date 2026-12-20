@@ -95,6 +95,26 @@ export const ANOMALY_CATEGORY_LABELS: Record<string, string> = {
   reprise_dta: "Lignes du DTA reprises de repérages antérieurs",
   croquis_doublon: "Croquis déjà repris dans un autre rapport",
   pieces_croquis: "Pièces lues sur les croquis",
+  reprise_rapport: "Lignes reprises d'un rapport antérieur (non importées)",
+  prelevement_regroupe: "Lignes regroupées sur un même prélèvement",
+};
+
+/** Noms lisibles des champs d'un matériau (pour « À contrôler : … »). */
+export const FIELD_LABELS: Record<string, string> = {
+  material: "matériau",
+  material_type: "type de matériau",
+  location: "localisation",
+  room: "pièce",
+  sample_ref: "n° de prélèvement",
+  lab_ref: "n° d'analyse",
+  fiber_type: "type de fibres",
+  status: "résultat",
+  conclusion_mode: "mode de conclusion",
+  justification: "justification",
+  justification_ref: "référence",
+  dossier_number: "n° de dossier",
+  report_date: "date",
+  source_page: "page",
 };
 
 export function display(value: string | null | undefined): string {

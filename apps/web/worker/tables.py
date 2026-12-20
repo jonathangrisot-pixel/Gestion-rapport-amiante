@@ -44,7 +44,10 @@ SECTION_TO_CHECK = re.compile(
 
 SECTION_IGNORE = re.compile(
     r"[ée]valuations?\s+p[ée]riodiques?|travaux\s+de\s+(?:retrait|confinement)|mesures\s+d['’]\s*empoussi[èe]rement"
-    r"|historique\s+des\s+dates|liste\s+des\s+(?:diff[ée]rents\s+)?rep[ée]rages|rapports?\s+de\s+rep[ée]rages?\s*$",
+    r"|historique\s+des\s+dates|liste\s+des\s+(?:diff[ée]rents\s+)?rep[ée]rages|rapports?\s+de\s+rep[ée]rages?\s*$"
+    # rapports précédents remis à l'opérateur, investigations non réalisées : pas de matériau conclu ici
+    r"|rapport\s*\(?s?\)?\s+pr[ée]c[ée]dent|investigations?\s+(?:non\s+r[ée]alis[ée]es|approfondies)"
+    r"|locaux\s+et\s+zones\s+n[ée]cessitant|composants\s+de\s+la\s+construction\s+n[ée]cessitant",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -194,12 +197,17 @@ class TableTemplate:
 
     def match(self, table: Any) -> dict[int, str] | None:
         cells = next((r.cells for r in table.rows if r.cells and all(c is not None for c in r.cells)), None)
-        if not cells or len(cells) != len(self.columns):
+        if not cells:
             return None
-        for (x0, x1, _), c in zip(self.columns, cells):
-            if abs(c[0] - x0) > 6 or abs(c[2] - x1) > 6:
+        # Même colonnes, éventuellement encadrées de colonnes de marge vides (cellules ajoutées à gauche/droite)
+        mapping: dict[int, str] = {}
+        for x0, x1, name in self.columns:
+            idx = next((i for i, c in enumerate(cells) if abs(c[0] - x0) <= 6 and abs(c[2] - x1) <= 6), None)
+            if idx is None:
                 return None
-        return {i: name for i, (_, _, name) in enumerate(self.columns) if name}
+            if name:
+                mapping[idx] = name
+        return mapping
 
 
 @dataclass
@@ -230,6 +238,10 @@ def extract_page_tables(page: pymupdf.Page, state: TableState) -> PageTables:
         log.warning("Détection de tableaux impossible page %s : %s", number, exc)
         return result
     if not found.tables:
+        continued = _continued_rows(page, state)
+        if continued:
+            result.rows.extend(continued)
+            result.headers_found += 1
         page_text = page.get_text("text", sort=True) or ""
         sec = section_in_text(page_text)
         if sec:
@@ -328,6 +340,46 @@ def extract_page_tables(page: pymupdf.Page, state: TableState) -> PageTables:
     return result
 
 
+def _continued_rows(page: pymupdf.Page, state: TableState) -> list[TableRow]:
+    """Fin d'un tableau en haut de page, dessinée en cellules colorées sans traits (non détectée comme tableau) :
+    lue dans les colonnes du tableau de la page précédente."""
+    template = state.template
+    if template is None or (state.section and state.section[0] == "IGNORER"):
+        return []
+    named = [(x0, x1, name) for x0, x1, name in template.columns if name]
+    if "material" not in {n for _, _, n in named}:
+        return []
+    left, right = template.columns[0][0], template.columns[-1][1]
+    # Cellules (fonds) alignées sur les colonnes du tableau, en haut de page et d'un seul bloc
+    rects = sorted((d["rect"] for d in page.get_drawings()
+                    if d.get("rect") is not None and d["rect"].x0 >= left - 6 and d["rect"].x1 <= right + 6
+                    and any(abs(d["rect"].x0 - x0) <= 6 for x0, _, _ in template.columns)),
+                   key=lambda r: r.y0)
+    if not rects or rects[0].y0 > page.rect.height * 0.35:
+        return []
+    top, bottom = rects[0].y0, rects[0].y1
+    for r in rects[1:]:
+        if r.y0 > bottom + 3:
+            break
+        bottom = max(bottom, r.y1)
+    if bottom - top < 12:
+        return []
+    cells: dict[str, str] = {}
+    raw: list[str] = []
+    for x0, x1, name in template.columns:
+        text = _clean(page.get_text("text", clip=pymupdf.Rect(x0, top, x1, bottom), sort=True))
+        raw.append(text)
+        if name and text:
+            cells[name] = text
+    if not cells.get("material") or len([v for v in raw if v]) < 2:
+        return []
+    tr = TableRow(page_number=page.number + 1, cells=cells, raw_cells=raw,
+                  section_status=state.section[0] if state.section else None,
+                  section_title=state.section[1] if state.section else None)
+    tr.excerpt = shorten(" | ".join(v for v in raw if v), 400) or ""
+    return [tr]
+
+
 def _strip_header(text: str) -> str:
     lines = [l for l in (text or "").splitlines()
              if l.strip() and not re.match(r"\s*(contrat|rap\.|rapport|date|page|aff\.)\s*(n[°o]\s*)?:", l, re.IGNORECASE)]
@@ -346,7 +398,8 @@ def _split_location(location: str) -> tuple[str | None, str | None]:
 def _mode_from_criteria(text: str) -> str:
     if not text:
         return "A_VERIFIER"
-    if JUDGEMENT.search(text) or re.search(r"connaissance\s+de\s+l['’]\s*op[ée]rateur|jugement|visuel", text, re.IGNORECASE):
+    if JUDGEMENT.search(text) or re.search(r"connaissance\s+de\s+l['’]\s*op[ée]rateur|jugement|visuel|par\s+nature",
+                                           text, re.IGNORECASE):
         return "JUGEMENT_PERSONNEL"
     if TECH_DOC.search(text) or re.search(r"document|marquage|fiche", text, re.IGNORECASE):
         return "DOCUMENT_TECHNIQUE"
@@ -384,6 +437,9 @@ def rows_to_materials(rows: list[TableRow]) -> list[dict[str, Any]]:
             uncertain.add("conclusion_mode")
         sample_ref = r.cells.get("sample_ref") or None
         lab_ref = r.cells.get("lab_ref") or (", ".join(r.lab_numbers) if r.lab_numbers else None)
+        if not (sample_ref or lab_ref):
+            # N° écrit dans la colonne des critères : « Réf PV : B1_B1 », « Analyse prélèvement E33 15180588 »
+            lab_ref = sample_id_in_criteria(criteria)
         if mode == "ANALYSE" and not (sample_ref or lab_ref):
             uncertain.update({"sample_ref", "lab_ref"})
         if not sample_ref:
@@ -412,10 +468,35 @@ def rows_to_materials(rows: list[TableRow]) -> list[dict[str, Any]]:
             "uncertain_fields": sorted(uncertain),
             "_section": r.section_title,
             "_survey_date": r.cells.get("survey_date"),
+            "_cited_report": cited_report(criteria),
             "_annotations": r.annotations,
             "_struck": r.struck,
         })
     return out
+
+
+_CRITERIA_PV = re.compile(r"R[ée]f\.?\s*PV\s*:?\s*([A-Z]{0,3}\s?\d{1,4}[A-Z]?)(?![A-Za-z0-9])", re.IGNORECASE)
+_CRITERIA_SAMPLE = re.compile(
+    r"\banalyse(?:\s+(?:du\s+)?pr[ée]l[èe]vement)?\s*(?:n[°o]\s*)?([A-Z]{1,3}\s?\d{1,4}[A-Z]?)\b", re.IGNORECASE)
+_CITED_NUMBER = re.compile(r"(?<![\w/])(\d{2}\s?\d{3}\s?\d{3,4})(?![\w/])")
+
+
+def sample_id_in_criteria(criteria: str | None) -> str | None:
+    """N° d'échantillon cité dans la colonne des critères, sinon None (jamais deviné)."""
+    text = criteria or ""
+    m = _CRITERIA_PV.search(text)
+    if m is None:
+        m = _CRITERIA_SAMPLE.search(text)
+        # « Résultat d'analyse E57 », « idem analyse E1 » : renvoi au résultat d'un autre échantillon
+        if m and re.search(r"(r[ée]sultat\s+d['’]?\s*|idem\s+|dito\s+)$", text[:m.start()], re.IGNORECASE):
+            return None
+    return re.sub(r"\s+", "", m.group(1)).upper() if m else None
+
+
+def cited_report(criteria: str | None) -> str | None:
+    """N° d'un rapport cité comme source du résultat (« … 15180588 », « rapport 14135362 »)."""
+    m = _CITED_NUMBER.search(criteria or "")
+    return re.sub(r"\s+", "", m.group(1)) if m else None
 
 
 def _justification(r: TableRow) -> str:

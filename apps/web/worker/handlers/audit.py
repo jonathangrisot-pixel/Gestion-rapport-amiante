@@ -17,8 +17,9 @@ from collections import Counter
 from datetime import date
 from typing import Any
 
-from ..bulletins import Bulletin, location_score, match_bulletins, parse_bulletin
+from ..bulletins import Bulletin, location_score, match_bulletins, parse_bulletins, sample_ids_of
 from .heuristics import PROSE
+from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
@@ -118,7 +119,11 @@ def _without_prose(text: str) -> str:
     return "\n".join(kept)
 
 
-def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
+def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict[str, Any]],
+                 skipped: set[int] | None = None) -> None:
+    """`skipped` : pages dont les lignes ont été volontairement écartées (reprises d'autres rapports, DTA)."""
+    skipped = skipped or set()
+    dta_doc = audit.document.get("report_type") == "DTA"
     by_page: dict[int, list[dict[str, Any]]] = {}
     for m in materials:
         if m.get("source_page"):
@@ -130,13 +135,15 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
         text = _page_text(p)
         # Les références citées dans une phrase de commentaire ne sont pas des lignes de tableau
         refs = find_sample_refs(_without_prose(text))
+        if n in skipped or dta_doc or DTA_PAGE.search(text[:800]):
+            continue  # lignes écartées volontairement, ou DTA (récapitulatif sans matériau propre)
         if (p["has_table"] and not p["is_lab_page"] and not by_page.get(n) and refs
                 and not VISITED_PARTS_PATTERN.search(text)):
             audit.add("lignes_non_extraites", "critical",
                       f"Page avec tableau et {len(refs)} référence(s) de prélèvement mais aucune ligne recensée",
                       n, ", ".join(sorted(set(refs))[:15]))
         nxt = numbers.get(n + 1)
-        if nxt and p["has_table"] and nxt["has_table"]:
+        if nxt and p["has_table"] and nxt["has_table"] and n + 1 not in skipped:
             last_rows = sorted(by_page.get(n, []), key=lambda m: m.get("created_at") or "")
             first_next = by_page.get(n + 1, [])
             tail = last_rows[-1] if last_rows else None
@@ -147,6 +154,16 @@ def _check_pages(audit: Audit, pages: list[dict[str, Any]], materials: list[dict
                 audit.add("tableau_coupe", "warning",
                           f"Tableau continu entre les pages {n} et {n + 1} : vérifier la ligne à cheval",
                           n, (tail or {}).get("source_excerpt") or shorten(text[-300:], 300))
+
+
+def _skipped_pages(ctx: WorkerContext, document: dict[str, Any]) -> set[int]:
+    notes = ctx.db.select("anomalies", "category, excerpt", document_id=document["id"], pass_number=2)
+    pages: set[int] = set()
+    for a in notes:
+        excerpt = a.get("excerpt") or ""
+        if a.get("category") in ("reprise_rapport", "reprise_dta") and excerpt.startswith(SKIPPED_PAGES_PREFIX):
+            pages.update(int(x) for x in re.findall(r"\d+", excerpt[len(SKIPPED_PAGES_PREFIX):]))
+    return pages
 
 
 def _check_refs(audit: Audit, materials: list[dict[str, Any]]) -> None:
@@ -229,16 +246,34 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
     # Un audit rejoué remplace les lignes qu'il avait créées depuis les bulletins
     ctx.db.table("materials").delete().eq("document_id", audit.document["id"]).eq("extraction_pass", 3).execute()
     materials = [m for m in materials if m.get("extraction_pass") != 3]
-    bulletins = []
-    for p in pages:
-        b = parse_bulletin(p["page_number"], _page_text(p))
-        if b is not None:
-            bulletins.append(b)
+    ocr_pages = {p["page_number"] for p in pages if p.get("text_source") == "ocr"}
+    parsed: list[Bulletin] = []
+    for p in sorted(pages, key=lambda p: (p["page_number"] in ocr_pages, p["page_number"])):
+        parsed.extend(parse_bulletins(p["page_number"], _page_text(p)))
+    # Bulletin présent deux fois (copie scannée + version texte) : une seule fois, la version texte d'abord
+    bulletins: list[Bulletin] = []
+    seen_results: set[tuple[str, str]] = set()
+    for b in parsed:
+        if b.sample_id and (norm_ref(b.sample_id), b.status) in seen_results:
+            continue
+        if b.sample_id:
+            seen_results.add((norm_ref(b.sample_id), b.status))
+        bulletins.append(b)
+    bulletin_pages = {b.page for b in parsed}
     if not bulletins:
         return set(), set()
-    ocr_pages = {p["page_number"] for p in pages if p.get("text_source") == "ocr"}
     candidates = [m for m in materials if m["conclusion_mode"] in ("ANALYSE", "A_VERIFIER")]
     matches = match_bulletins(bulletins, candidates)
+    # Bulletin resté seul et ligne non numérotée de la même pièce (nature écrite autrement) : on les relie
+    taken = {b.key for b, _ in matches.values()}
+    for b in bulletins:
+        if b.key in taken or not b.sample_id:
+            continue
+        near = sorted(((location_score(b, m), m) for m in candidates
+                       if m["id"] not in matches and not sample_ids_of(m)), key=lambda sm: sm[0], reverse=True)
+        if near and near[0][0] >= BULLETIN_NEAR_SCORE and (len(near) == 1 or near[0][0] - near[1][0] >= 0.15):
+            matches[near[0][1]["id"]] = (b, "localisation")
+            taken.add(b.key)
     by_id = {m["id"]: m for m in candidates}
 
     for material_id, (b, how) in matches.items():
@@ -273,7 +308,7 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
                       f"Statut complété depuis le bulletin page {b.page} : {b.status}"
                       + (" (bulletin scanné lu par OCR, à confirmer)" if from_ocr else ""),
                       b.page, b.label, material_id)
-        elif how != "localisation":
+        else:
             # Règle retenue : le résultat du bulletin d'analyse prime sur le tableau du rapport
             if b.fiber_type and b.status == "AMIANTE":
                 update["fiber_type"] = b.fiber_type
@@ -285,29 +320,19 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
             })
             audit.add("contradiction_bulletin", "warning",
                       f"Le tableau indiquait {table_status}, le bulletin page {b.page} indique {b.status} : "
-                      "statut du bulletin retenu", m.get("source_page"),
-                      f"{m.get('source_excerpt') or ''} | {b.label}", material_id)
-        else:
-            # Bulletin rattaché seulement par la pièce et la nature : on ne tranche pas seul
-            update.update({
-                "status": "A_VERIFIER",
-                "justification": f"Contradiction : tableau {table_status}, {source}",
-                "uncertain_fields": uncertain + ["status"],
-            })
-            audit.add("contradiction_bulletin", "critical",
-                      f"Le tableau indique {table_status} mais le bulletin page {b.page} (rattaché par la pièce et "
-                      f"la nature) indique {b.status} : statut à trancher", m.get("source_page"),
+                      f"statut du bulletin retenu (rattaché par {how_txt})", m.get("source_page"),
                       f"{m.get('source_excerpt') or ''} | {b.label}", material_id)
         ctx.db.table("materials").update(update).eq("id", material_id).execute()
 
-    matched_pages = {b.page for b, _ in matches.values()}
+    matched_keys = {b.key for b, _ in matches.values()}
     created: list[dict[str, Any]] = []
     for b in bulletins:
-        if b.page in matched_pages:
+        if b.key in matched_keys:
             continue
         positive = b.status == "AMIANTE"
-        # Une ligne de la même pièce existe déjà (nature écrite autrement) : on signale, on ne double pas
-        near = max((location_score(b, m) for m in materials), default=0.0)
+        # Une ligne libre de la même pièce existe (nature écrite autrement) : on signale, on ne double pas.
+        # Les lignes déjà rattachées à un autre bulletin ne comptent pas (deux échantillons d'une même pièce).
+        near = max((location_score(b, m) for m in materials if m["id"] not in matches), default=0.0)
         if audit.document.get("report_type") != "DTA" and b.sample_id and near < BULLETIN_NEAR_SCORE:
             # Bulletin prioritaire : l'échantillon analysé devient une ligne, avec les valeurs du bulletin
             created.append(_material_from_bulletin(audit.document, b))
@@ -324,7 +349,108 @@ def _check_bulletins(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any
         audit.add("bulletin_sans_ligne", "info",
                   f"{len(created)} matériau(x) absent(s) du tableau créé(s) à partir de leur bulletin d'analyse "
                   f"(pages {', '.join(str(m['source_page']) for m in created)})")
-    return set(matches), {b.page for b in bulletins}
+    return set(matches), bulletin_pages
+
+
+SAME_SAMPLE_MARK = "Même prélèvement que"
+_PLACE_STOP = {"rez", "de", "chaussee", "ecole", "batiment", "le", "la", "les", "du", "des", "et"}
+
+
+def _place_words(m: dict[str, Any]) -> set[str]:
+    words = set(room_key(" ".join(str(m.get(k) or "") for k in ("room", "location"))).split())
+    return {w for w in words if w not in _PLACE_STOP and len(w) > 1}
+
+
+def _same_place(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    wa, wb = _place_words(a), _place_words(b)
+    return bool(wa and wb) and len(wa & wb) / min(len(wa), len(wb)) >= 0.5
+
+
+def _single_sample(m: dict[str, Any]) -> str | None:
+    ids = sample_ids_of(m)
+    return next(iter(ids)) if len(ids) == 1 else None
+
+
+def _merge_same_sample(audit: Audit, ctx: WorkerContext, document: dict[str, Any]) -> None:
+    """Un prélèvement = un matériau. Les lignes qui reprennent le résultat d'un même échantillon (« idem »,
+    « dito », même n°) sont regroupées sous la ligne du prélèvement ; une ligne recopiée dans un autre rapport
+    du bâtiment est regroupée sous celle du rapport qui contient le bulletin. Rien n'est supprimé : les lignes
+    regroupées restent consultables (« afficher les écartés »)."""
+    rows = ctx.db.select(
+        "materials",
+        "id, document_id, room, location, material, sample_ref, lab_ref, status, justification, justification_ref, "
+        "source_page, report_date, dossier_number, is_active, merged_into, created_at",
+        building_id=document["building_id"],
+    )
+    rows = [r for r in rows if r["is_active"] or (r.get("justification") or "").startswith(SAME_SAMPLE_MARK)]
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        sid = _single_sample(r)
+        if not sid:
+            continue
+        if r["document_id"] == document["id"]:
+            groups.setdefault((document["id"], sid), []).append(r)
+    # Entre rapports : n° à préfixe (« B1 », « F3 », « W1 ») seulement, un n° nu (« 12 ») se répète d'un rapport à l'autre
+    cross: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        sid = _single_sample(r)
+        if sid and re.match(r"^[A-Z]{1,3}\d", sid, re.IGNORECASE):
+            cross.setdefault(sid, []).append(r)
+
+    def confirmed(r: dict[str, Any]) -> bool:
+        return (r.get("justification_ref") or "").startswith("Bulletin")
+
+    def merge(keeper: dict[str, Any], others: list[dict[str, Any]], where: str) -> None:
+        for o in others:
+            if o["id"] == keeper["id"]:
+                continue
+            note = (f"{SAME_SAMPLE_MARK} la ligne page {keeper.get('source_page')} "
+                    f"({keeper.get('room') or keeper.get('location') or 'pièce non précisée'}) {where}")
+            ctx.db.table("materials").update({"is_active": False, "merged_into": keeper["id"], "justification": note}) \
+                .eq("id", o["id"]).execute()
+            o["is_active"] = False
+
+    merged_here = 0
+    for (_, sid), members in groups.items():
+        live = [r for r in members if not (r.get("justification") or "").startswith(SAME_SAMPLE_MARK) or r["is_active"]]
+        if len(members) < 2 or len({r["status"] for r in members}) != 1:
+            continue
+        # Ligne du prélèvement : rattachée au bulletin par son n° ou sa pièce, sinon la première du tableau
+        keeper = sorted(members, key=lambda r: (
+            "renvoi" in (r.get("justification") or ""),
+            (r.get("justification") or "").startswith(SAME_SAMPLE_MARK),
+            r.get("source_page") or 0, r.get("created_at") or ""))[0]
+        if not live:
+            continue
+        merge(keeper, members, f"(échantillon {sid}) : regroupée")
+        merged_here += len(members) - 1
+    for sid, members in cross.items():
+        docs = {r["document_id"] for r in members}
+        if len(docs) < 2 or document["id"] not in docs or len({r["status"] for r in members}) != 1:
+            continue
+        originals = [r for r in members if confirmed(r)]
+        if not originals:
+            # Aucun bulletin lisible : la ligne du rapport le plus ancien est l'originale, si c'est bien la même pièce
+            first = sorted(members, key=lambda r: (str(r.get("report_date") or "9999"), r.get("created_at") or ""))[0]
+            if all(_same_place(first, r) for r in members):
+                originals = [first]
+            else:
+                continue
+        keeper = sorted(originals, key=lambda r: (str(r.get("report_date") or "9999"), r.get("created_at") or ""))[0]
+        copies = [r for r in members if r["document_id"] != keeper["document_id"]
+                  and (not confirmed(r) or norm_ref(r.get("dossier_number")) == norm_ref(keeper.get("dossier_number")))
+                  and (confirmed(keeper) or _same_place(keeper, r))]
+        if copies:
+            merge(keeper, copies, f"d'un autre rapport du bâtiment (échantillon {sid}, bulletin dans le rapport "
+                                  f"du {keeper.get('report_date') or 'date non précisée'}) : regroupée")
+            if any(c["document_id"] == document["id"] for c in copies):
+                audit.add("reprise_rapport", "info",
+                          f"Échantillon {sid} déjà recensé dans un autre rapport du bâtiment (avec son bulletin) : "
+                          "ligne regroupée sous l'originale")
+    if merged_here:
+        audit.add("prelevement_regroupe", "info",
+                  f"{merged_here} ligne(s) reprenant le résultat d'un échantillon déjà listé (« idem », « dito », même n°) "
+                  "regroupée(s) sous la ligne du prélèvement : un prélèvement = un matériau")
 
 
 # En dessous de ce score, aucune ligne du tableau ne ressemble au bulletin : il manque une ligne
@@ -364,8 +490,8 @@ def _check_lab(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], ma
                matched: set[str] | None = None, bulletin_pages: set[int] | None = None) -> int:
     matched = matched or set()
     bulletin_pages = bulletin_pages or set()
-    lab_pages = [p for p in pages if p["is_lab_page"]]
-    if not lab_pages:
+    lab_pages = [p for p in pages if p["is_lab_page"] and not DTA_PAGE.search(_page_text(p)[:800])]
+    if not lab_pages or audit.document.get("report_type") == "DTA":
         return 0
     lab_text = {p["page_number"]: _page_text(p) for p in lab_pages}
     ocr_pages = {p["page_number"] for p in lab_pages if p.get("text_source") == "ocr"}
@@ -706,11 +832,12 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
                   "(l'OCR du navigateur les lit tant que l'appli reste ouverte)", unread[0])
 
     ctx.keepalive()
-    _check_pages(audit, pages, materials)
+    _check_pages(audit, pages, materials, _skipped_pages(ctx, document))
     _check_refs(audit, materials)
     _dedupe_rooms(ctx, document)
     matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
     completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages)
+    _merge_same_sample(audit, ctx, document)
     materials = db.select(
         "materials",
         "id, material, room, location, sample_ref, lab_ref, status, conclusion_mode, justification, justification_ref, "
