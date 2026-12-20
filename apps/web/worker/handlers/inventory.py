@@ -103,7 +103,7 @@ def validate_material(
 
     if row["status"] not in ("AMIANTE", "NON_AMIANTE", "A_VERIFIER"):
         row["status"] = "A_VERIFIER"
-    if row["conclusion_mode"] not in ("ANALYSE", "JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "A_VERIFIER"):
+    if row["conclusion_mode"] not in ("ANALYSE", "JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "POSTERIEUR_1997", "A_VERIFIER"):
         row["conclusion_mode"] = "A_VERIFIER"
     if row["status"] == "A_VERIFIER":
         uncertain.add("status")
@@ -111,7 +111,7 @@ def validate_material(
         uncertain.add("conclusion_mode")
     if row["conclusion_mode"] == "ANALYSE" and not (row["sample_ref"] or row["lab_ref"]):
         uncertain.update({"sample_ref", "lab_ref"})
-    if row["conclusion_mode"] in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE") and not (row["justification"] or row["justification_ref"]):
+    if row["conclusion_mode"] in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "POSTERIEUR_1997") and not (row["justification"] or row["justification_ref"]):
         uncertain.add("justification")
     if not row["material"]:
         row["material"] = NON_PRECISE
@@ -277,7 +277,7 @@ def _keep_own_rows(document: dict[str, Any], task: dict[str, Any], rows: list[di
         if origin:
             prior.append((row, origin))
             continue
-        if (is_dta or page in dta_pages) and row.get("conclusion_mode") not in ("ANALYSE", "JUGEMENT_PERSONNEL"):
+        if (is_dta or page in dta_pages) and row.get("conclusion_mode") not in ("ANALYSE", "JUGEMENT_PERSONNEL", "POSTERIEUR_1997"):
             dta_rows.append(row)
             continue
         kept.append(row)

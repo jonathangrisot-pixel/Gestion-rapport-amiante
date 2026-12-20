@@ -129,7 +129,7 @@ def extract_rows(page_number: int, text: str, is_lab_page: bool) -> list[dict[st
             uncertain.append("conclusion_mode")
         if mode == "ANALYSE" and not ref:
             uncertain.append("sample_ref")
-        if mode in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE"):
+        if mode in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "POSTERIEUR_1997"):
             justification = shorten(joined, 300)
         else:
             justification = None

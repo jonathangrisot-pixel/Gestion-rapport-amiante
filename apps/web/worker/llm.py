@@ -57,7 +57,7 @@ INVENTORY_SCHEMA: dict[str, Any] = {
                     "status": {"type": "string", "enum": ["AMIANTE", "NON_AMIANTE", "A_VERIFIER"]},
                     "conclusion_mode": {
                         "type": "string",
-                        "enum": ["ANALYSE", "JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "A_VERIFIER"],
+                        "enum": ["ANALYSE", "JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "POSTERIEUR_1997", "A_VERIFIER"],
                     },
                     "justification": NSTR,
                     "justification_ref": NSTR,
@@ -118,7 +118,7 @@ INVENTORY_SCHEMA: dict[str, Any] = {
 INVENTORY_SYSTEM = """Tu es un assistant de reprise d'historique de diagnostics amiante français (DTA, repérage avant travaux RAT, repérage avant démolition RAD).
 On te donne le texte de quelques pages consécutives d'UN rapport. Tu dois recenser de façon EXHAUSTIVE chaque matériau/produit repéré ou sondé, qu'il soit amianté ou non :
 - les prélèvements analysés (positifs ET négatifs) : conclusion_mode = ANALYSE, avec le n° de prélèvement (sample_ref) et le n° d'analyse/laboratoire (lab_ref) s'ils sont écrits ;
-- les conclusions hors analyse : JUGEMENT_PERSONNEL (jugement de l'opérateur, « sur décision de l'opérateur », « matériau présumé ») ou DOCUMENT_TECHNIQUE (fiche/notice/document technique, marquage) avec la justification telle qu'écrite ;
+- les conclusions hors analyse : JUGEMENT_PERSONNEL (jugement de l'opérateur, « sur décision de l'opérateur », « matériau présumé ») ou DOCUMENT_TECHNIQUE (fiche/notice/document technique, marquage) ou POSTERIEUR_1997 (matériau déclaré postérieur à 1997 / non susceptible de contenir de l'amiante) avec la justification telle qu'écrite ;
 - tout cas ambigu : status et/ou conclusion_mode = A_VERIFIER.
 
 RÈGLES ABSOLUES (anti-hallucination) :

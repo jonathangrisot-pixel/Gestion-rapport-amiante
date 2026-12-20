@@ -40,6 +40,12 @@ function bulletinPage(m: Material): number | null {
   return match ? Number(match[1]) : null;
 }
 
+/** Page du rapport (photo, document) qui prouve qu'un matériau est postérieur à 1997, si trouvée. */
+function proofPage(m: Material): number | null {
+  const match = /^Preuve post[ée]rieur 1997 p\.\s*(\d+)/i.exec(m.justification_ref ?? "");
+  return match ? Number(match[1]) : null;
+}
+
 /** Doutes réels restant sur la ligne, une fois écartés les champs mineurs et ceux confirmés par bulletin. */
 function realDoubts(m: Material): string[] {
   const confirmed = bulletinPage(m) !== null;
@@ -195,6 +201,7 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
       page: page ?? m.source_page ?? 1,
       excerpt: m.source_excerpt,
       bulletinPage: bulletinPage(m),
+      proofPage: proofPage(m),
     });
   }
 
@@ -280,6 +287,7 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
                 const d = docMap.get(m.document_id);
                 const doubts = realDoubts(m);
                 const bp = bulletinPage(m);
+                const pp = proofPage(m);
                 const flagged = needsCheck(m);
                 return (
                   <tr key={m.id} className={`${m.is_active ? "" : "opacity-50"} ${flagged ? "border-l-4 border-l-amber-400" : ""}`}>
@@ -306,6 +314,17 @@ export function MaterialsTable({ buildingId, readOnly }: { buildingId: string; r
                         <button type="button" className="rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800 hover:underline" onClick={() => openPage(m, bp)}>
                           ✓ Bulletin p. {bp}
                         </button>
+                      ) : m.conclusion_mode === "POSTERIEUR_1997" ? (
+                        <span>
+                          Postérieur à 1997
+                          {pp !== null ? (
+                            <button type="button" className="ml-1 rounded bg-emerald-50 px-1.5 py-0.5 font-medium text-emerald-800 hover:underline" onClick={() => openPage(m, pp)}>
+                              ✓ Preuve p. {pp}
+                            </button>
+                          ) : (
+                            <span className="block text-slate-500">Preuve (photo, document) non fournie dans le rapport</span>
+                          )}
+                        </span>
                       ) : m.conclusion_mode === "ANALYSE" ? (
                         <span>Tableau du rapport</span>
                       ) : (

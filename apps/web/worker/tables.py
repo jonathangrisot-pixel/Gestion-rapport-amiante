@@ -19,7 +19,7 @@ from typing import Any
 
 import pymupdf
 
-from .text_utils import JUDGEMENT, TECH_DOC, norm, shorten, strip_accents
+from .text_utils import JUDGEMENT, POST_1997, TECH_DOC, norm, shorten, strip_accents
 
 log = logging.getLogger(__name__)
 
@@ -473,8 +473,10 @@ def _split_location(location: str) -> tuple[str | None, str | None]:
 def _mode_from_criteria(text: str) -> str:
     if not text:
         return "A_VERIFIER"
+    if POST_1997.search(text):
+        return "POSTERIEUR_1997"
     if JUDGEMENT.search(text) or re.search(r"connaissance\s+de\s+l['’]\s*op[ée]rateur|jugement|visuel|par\s+nature"
-                                           r"|post[ée]rieur\s+(?:[àa]\s+)?1997|non\s+susceptible\s+de\s+contenir",
+                                           r"|non\s+susceptible\s+de\s+contenir",
                                            text, re.IGNORECASE):
         return "JUGEMENT_PERSONNEL"
     if TECH_DOC.search(text) or re.search(r"document|marquage|fiche", text, re.IGNORECASE):

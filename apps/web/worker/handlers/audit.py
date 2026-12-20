@@ -40,6 +40,40 @@ from ..text_utils import (
 log = logging.getLogger(__name__)
 
 
+# Preuve qu'un matériau est postérieur à 1997 : date de pose / fabrication, facture, PV de réception, photo d'étiquette
+_PROOF_1997 = re.compile(
+    r"date\s+de\s+(?:pose|fabrication|mise\s+en\s+[œo]e?uvre|livraison|r[ée]ception\s+des\s+travaux)"
+    r"|ann[ée]e\s+de\s+(?:pose|fabrication)|fabriqu[ée]e?s?\s+en\s+(?:19|20)\d\d|pos[ée]e?s?\s+en\s+(?:199[89]|20\d\d)"
+    r"|\bfacture\b|proc[èe]s[-\s]verbal\s+de\s+r[ée]ception|attestation\s+de\s+(?:pose|fabrication)"
+    r"|(?:photo|[ée]tiquette|marquage)[^\n]{0,60}(?:199[89]|20\d\d)",
+    re.IGNORECASE,
+)
+
+
+def _post_1997_proof(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]], materials: list[dict[str, Any]]) -> None:
+    """Pour un matériau « postérieur à 1997 », page du rapport qui le prouve (photo, document, date de pose),
+    seulement si elle cite aussi ce matériau. Rien n'est supposé : sans page, la preuve reste « non fournie »."""
+    targets = [m for m in materials if m.get("conclusion_mode") == "POSTERIEUR_1997" and m.get("is_active", True)]
+    if not targets:
+        return
+    texts = {p["page_number"]: _page_text(p) for p in pages}
+    for m in targets:
+        words = {w for w in _tokens(m.get("material")) if len(w) > 3}
+        found = None
+        for n, text in sorted(texts.items()):
+            if n == m.get("source_page") or not _PROOF_1997.search(text):
+                continue
+            if words and words & _tokens(text):
+                found = n
+                break
+        if found is None:
+            audit.add("champ_non_precise", "info",
+                      "Matériau déclaré postérieur à 1997 : aucune photo ni document de preuve trouvé dans le rapport",
+                      m.get("source_page"), m.get("source_excerpt"), m["id"])
+            continue
+        ctx.db.table("materials").update({"justification_ref": f"Preuve postérieur 1997 p. {found}"}).eq("id", m["id"]).execute()
+
+
 def _page_text(row: dict[str, Any]) -> str:
     return row.get("vision_text") or row.get("ocr_text") or row.get("native_text") or ""
 
@@ -672,7 +706,7 @@ def _check_required(audit: Audit, materials: list[dict[str, Any]]) -> None:
             missing.append("mode de conclusion")
         if mode == "ANALYSE" and not (m.get("sample_ref") or m.get("lab_ref")):
             missing.append("n° de prélèvement / labo")
-        if mode in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE") and not (m.get("justification") or m.get("justification_ref")):
+        if mode in ("JUGEMENT_PERSONNEL", "DOCUMENT_TECHNIQUE", "POSTERIEUR_1997") and not (m.get("justification") or m.get("justification_ref")):
             missing.append("justification")
         if not m.get("room") and not m.get("location"):
             missing.append("emplacement")
@@ -933,6 +967,7 @@ def run_audit(ctx: WorkerContext, task: dict[str, Any]) -> dict[str, Any]:
     matched, bulletin_pages = _check_bulletins(audit, ctx, pages, materials)
     completed = _check_lab(audit, ctx, pages, materials, matched, bulletin_pages)
     _merge_same_sample(audit, ctx, document)
+    _post_1997_proof(audit, ctx, pages, materials)
     materials = db.select(
         "materials",
         "id, material, room, location, sample_ref, lab_ref, status, conclusion_mode, justification, justification_ref, "

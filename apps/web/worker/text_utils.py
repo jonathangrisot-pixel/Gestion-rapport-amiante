@@ -243,7 +243,14 @@ def detect_status(text: str) -> str:
     return "A_VERIFIER"
 
 
+# « Postérieur à 1997, non susceptible de contenir de l'amiante » : matériau posé après l'interdiction
+POST_1997 = re.compile(r"post[ée]rieur\w*\s+(?:[àa]\s+)?(?:(?:01/)?07/)?1997|\bpost\.?\s+1997|apr[èe]s\s+(?:le\s+)?(?:1er\s+juillet\s+)?1997",
+                       re.IGNORECASE)
+
+
 def detect_mode(text: str, has_sample_ref: bool) -> str:
+    if POST_1997.search(text):
+        return "POSTERIEUR_1997"
     if JUDGEMENT.search(text):
         return "JUGEMENT_PERSONNEL"
     if TECH_DOC.search(text):

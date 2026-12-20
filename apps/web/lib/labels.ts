@@ -30,6 +30,7 @@ export const MODE_LABELS: Record<ConclusionMode, string> = {
   ANALYSE: "Analyse",
   JUGEMENT_PERSONNEL: "Jugement personnel",
   DOCUMENT_TECHNIQUE: "Document technique",
+  POSTERIEUR_1997: "Postérieur à 1997",
   A_VERIFIER: "À vérifier",
 };
 

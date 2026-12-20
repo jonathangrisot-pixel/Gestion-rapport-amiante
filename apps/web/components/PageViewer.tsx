@@ -14,6 +14,8 @@ export interface PageTarget {
   excerpt: string | null;
   /** Page du bulletin d'analyse dans le même rapport, si connue. */
   bulletinPage: number | null;
+  /** Page qui prouve qu'un matériau est postérieur à 1997 (photo, document), si trouvée. */
+  proofPage?: number | null;
 }
 
 /** Affiche une seule page du PDF source (pas le rapport entier), avec page précédente / suivante. */
@@ -112,6 +114,9 @@ export function PageViewer({ target, onClose }: { target: PageTarget; onClose: (
           )}
           {target.bulletinPage && target.bulletinPage !== page && (
             <button type="button" className="btn-ghost" onClick={() => setPage(target.bulletinPage ?? 1)}>Voir le bulletin d&apos;analyse (p. {target.bulletinPage})</button>
+          )}
+          {target.proofPage && target.proofPage !== page && (
+            <button type="button" className="btn-ghost" onClick={() => setPage(target.proofPage ?? 1)}>Voir la preuve postérieur 1997 (p. {target.proofPage})</button>
           )}
           <button type="button" className="ml-auto text-xs text-brand-700 hover:underline" onClick={() => void openFull()}>Ouvrir le PDF complet</button>
         </div>

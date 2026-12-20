@@ -21,7 +21,7 @@ function analysisLink(m: Material): string {
     const parts = [m.sample_ref && `Prél. ${m.sample_ref}`, m.lab_ref && `Labo ${m.lab_ref}`].filter(Boolean);
     return parts.length ? parts.join(" / ") : NON_PRECISE;
   }
-  if (m.conclusion_mode === "JUGEMENT_PERSONNEL" || m.conclusion_mode === "DOCUMENT_TECHNIQUE") {
+  if (m.conclusion_mode === "JUGEMENT_PERSONNEL" || m.conclusion_mode === "DOCUMENT_TECHNIQUE" || m.conclusion_mode === "POSTERIEUR_1997") {
     const parts = [m.justification, m.justification_ref].filter(Boolean);
     return parts.length ? parts.join(" — ") : NON_PRECISE;
   }

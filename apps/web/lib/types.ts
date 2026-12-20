@@ -3,7 +3,7 @@
 
 export type ReportType = "DTA" | "RAT" | "RAD" | "AUTRE" | "A_VERIFIER";
 export type MaterialStatus = "AMIANTE" | "NON_AMIANTE" | "A_VERIFIER";
-export type ConclusionMode = "ANALYSE" | "JUGEMENT_PERSONNEL" | "DOCUMENT_TECHNIQUE" | "A_VERIFIER";
+export type ConclusionMode = "ANALYSE" | "JUGEMENT_PERSONNEL" | "DOCUMENT_TECHNIQUE" | "POSTERIEUR_1997" | "A_VERIFIER";
 export type DocumentStatus = "uploaded" | "processing" | "processed" | "needs_attention" | "error" | "cancelled";
 export type JobStatus = "queued" | "running" | "needs_attention" | "done" | "cancelled" | "failed";
 export type PassStatus = "pending" | "running" | "done" | "partial_failed" | "done_with_errors" | "cancelled";
