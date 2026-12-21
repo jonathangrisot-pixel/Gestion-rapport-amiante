@@ -292,6 +292,9 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
     if not lab:
         return
     rows = own_lab_rows(lab)
+    # PV antérieurs : toutes les pages après le rapport du labo (une page de garde de PV n'est pas toujours vue
+    # comme page laboratoire)
+    annex = {p["page_number"]: _page_text(p) for p in pages if p["page_number"] >= min(lab)}
     linked = prior = 0
     missing: list[str] = []
     for m in materials:
@@ -324,7 +327,7 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
             linked += 1
         else:
             origin = re.match(r"Rapport ant[ée]rieur\s+(.+)$", m.get("justification_ref") or "")
-            page = prior_pv_page(lab, origin.group(1), ref) if origin and ref else None
+            page = prior_pv_page(annex, origin.group(1), ref) if origin and ref else None
             if page is None:
                 continue
             update["justification_ref"] = f"Bulletin d'analyse p. {page} (PV antérieur, rapport {origin.group(1)})"

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 _LAB_ROW = re.compile(r"^\W{0,4}(\d{3})\s*[|(\[]\s*(?:[A-Z]{2,}|\d{2}[A-Z])", re.MULTILINE)
 _CLIENT_ROW = re.compile(r"\|\s*\d{2}-(\d{3})\b")
 # 2e présentation : « DIA-VLL10-2610-011- | … » puis le n° du prélèvement en début de ligne suivante
-_CLIENT_ROW_2 = re.compile(r"[A-Z]{2,}[\w\-]*?\d-\s*(?:\|[^\n]*)?\n\s*(\d{3})\b")
+_CLIENT_ROW_2 = re.compile(r"[A-Z]{2,}[\w\-]*?\d-[ \t]*(?:[|(][^\n]*|[^\n]{0,60})\n\s*(\d{3})\b")
 _ROOM_CODE = re.compile(r"\b([A-Z]{1,2}\d{2,3})\b")
 _NEGATIVE = re.compile(r"amiante\s+non\b|non\s*d[ée]tect", re.IGNORECASE)
 _FIBER = re.compile(r"\b(chrysotile|amosite|crocidolite|tr[ée]molite|actinolite|anthophyllite)\b", re.IGNORECASE)
@@ -90,17 +90,56 @@ def guess_page(rows: dict[str, LabRow], sample: str, room: str | None, pages: di
     return a, False
 
 
+def _report_key(report: str) -> str:
+    """N° du rapport d'origine : « A315180588_1_… » → 315180588, « RAPPORT N° 14 135 362 » → 14135362."""
+    text = re.sub(r"(?<=\d)[ .](?=\d{3}\b)", "", report or "")
+    m = re.search(r"\d{6,}", text)
+    return m.group(0) if m else ""
+
+
+def _same_lot(a: str, b: str) -> bool:
+    """Même référence de lot, à un caractère mal lu près (« 15812263 » / « 15312263 »)."""
+    return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= 1
+
+
+_INDEXED_REF = re.compile(r"/\s*([A-Z]{0,2})\s*(\w{1,5})\s*-\s*(\d{1,3})\s*/\s*(\d{1,3})")
+
+
 def prior_pv_page(pages: dict[int, str], report: str, sample: str) -> int | None:
-    """Page du PV annexé d'un ancien rapport (n° de rapport + n° de prélèvement dans la référence client)."""
-    key = re.sub(r"[^A-Z0-9]", "", (re.match(r"\s*([A-Za-z]{0,3}\d{5,})", report or "") or [None, ""])[1].upper())
+    """Page du PV annexé d'un ancien rapport. Dans l'ordre :
+    1. référence client avec le n° du rapport et le n° du prélèvement (« A315180588_GS CHAMBORD_47 - 9/88 ») ;
+    2. référence client « … / E90 - 2/4 » portant le n° du prélèvement, une seule fois dans l'annexe ;
+    3. n° voisin lu (« E90 - 2/4 ») : le PV du même lot à la position d'à côté (« ESS - 1/4 », mal lu par l'OCR) ;
+    4. PV d'un seul échantillon titré du n° du rapport (« RAPPORT D'ANALYSE N°A3-WM-16166800 »)."""
+    key = _report_key(report)
     sample = (sample or "").strip()
-    if len(key) < 6 or not sample:
+    if not sample:
         return None
-    pattern = re.compile(rf"(?:^|[_/\s\-]){re.escape(sample)}\s*-\s*\d+\s*/\s*\d+", re.IGNORECASE)
-    hits = []
-    for number, raw in sorted(pages.items()):
-        for m in _CLIENT_REF.finditer(_norm(raw)):
-            ref = m.group(1)
-            if key in re.sub(r"[^A-Z0-9]", "", ref.upper()) and pattern.search(ref):
-                hits.append(number)
-    return hits[0] if len(set(hits)) == 1 else None
+    refs = [(n, m.group(1)) for n, raw in sorted(pages.items()) for m in _CLIENT_REF.finditer(_norm(raw))]
+    if len(key) >= 6:
+        pattern = re.compile(rf"(?:^|[_/\s\-]){re.escape(sample)}\s*-\s*\d+\s*/\s*\d+", re.IGNORECASE)
+        hits = {n for n, ref in refs if key in re.sub(r"\D", "", ref) and pattern.search(ref)}
+        if len(hits) == 1:
+            return hits.pop()
+    indexed = [(n, ref, m) for n, ref in refs if (m := _INDEXED_REF.search(ref))]
+    exact = {n for n, _, m in indexed if m.group(2).upper() == sample.upper()}
+    if len(exact) == 1:
+        return exact.pop()
+    if sample.isdigit():
+        for step in (1, -1):
+            near = [(n, ref, m) for n, ref, m in indexed if m.group(2) == str(int(sample) + step)]
+            if len(near) != 1:
+                continue
+            _, ref, m = near[0]
+            lot, pos, total = ref[:m.start()].strip(), int(m.group(3)), m.group(4)
+            twin = {n for n, r2, m2 in indexed if _same_lot(r2[:m2.start()].strip(), lot)
+                    and int(m2.group(3)) == pos - step and m2.group(4) == total}
+            if len(twin) == 1:
+                return twin.pop()
+    if len(key) >= 6:
+        titled = sorted(n for n, raw in pages.items()
+                        if re.search(r"rapport\s+d['’]\s*analyse", _norm(raw), re.IGNORECASE)
+                        and key in re.sub(r"\D", "", _norm(raw)[:1500]))
+        if len(titled) >= 1 and titled[-1] - titled[0] <= 2:
+            return titled[0]
+    return None
