@@ -23,7 +23,7 @@ from .inventory import DTA_PAGE, SKIPPED_PAGES_PREFIX
 from ..context import WorkerContext
 from ..rooms_survey import survey_rooms
 from ..zpso import is_zpso_report, zpso_numbers_listed
-from ..zpso_lab import guess_page, own_lab_rows, prior_pv_page
+from ..zpso_lab import _report_key, guess_page, own_lab_rows, prior_pv_page
 from ..pdf_utils import SAME_SKETCH_MAX_DISTANCE, hash_distance, image_hash, open_pdf, render_png
 from ..text_utils import (
     find_sample_refs,
@@ -292,12 +292,22 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
     if not lab:
         return
     rows = own_lab_rows(lab)
+    # Références à jour : le recoupement des bulletins vient de relier certaines lignes
+    fresh = {r["id"]: r.get("justification_ref") for r in ctx.db.select("materials", "id, justification_ref",
+                                                                         document_id=audit.document["id"])}
+    origins = [re.match(r"Rapport ant[ée]rieur\s+(.+)$", fresh.get(m["id"]) or "") for m in materials]
+    per_report: dict[str, int] = {}
+    for o in origins:
+        if o:
+            per_report[o.group(1)] = per_report.get(o.group(1), 0) + 1
+    keys = {_report_key(r) for r in per_report}
     # PV antérieurs : toutes les pages après le rapport du labo (une page de garde de PV n'est pas toujours vue
     # comme page laboratoire)
     annex = {p["page_number"]: _page_text(p) for p in pages if p["page_number"] >= min(lab)}
     linked = prior = 0
     missing: list[str] = []
     for m in materials:
+        m = {**m, "justification_ref": fresh.get(m["id"], m.get("justification_ref"))}
         if (m.get("justification_ref") or "").startswith("Bulletin"):
             continue
         ref = (m.get("sample_ref") or "").strip()
@@ -327,7 +337,8 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
             linked += 1
         else:
             origin = re.match(r"Rapport ant[ée]rieur\s+(.+)$", m.get("justification_ref") or "")
-            page = prior_pv_page(annex, origin.group(1), ref) if origin and ref else None
+            page = (prior_pv_page(annex, origin.group(1), ref, keys, per_report.get(origin.group(1), 0) == 1)
+                    if origin and ref else None)
             if page is None:
                 continue
             update["justification_ref"] = f"Bulletin d'analyse p. {page} (PV antérieur, rapport {origin.group(1)})"

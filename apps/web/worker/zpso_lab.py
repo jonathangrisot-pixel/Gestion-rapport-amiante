@@ -105,12 +105,14 @@ def _same_lot(a: str, b: str) -> bool:
 _INDEXED_REF = re.compile(r"/\s*([A-Z]{0,2})\s*(\w{1,5})\s*-\s*(\d{1,3})\s*/\s*(\d{1,3})")
 
 
-def prior_pv_page(pages: dict[int, str], report: str, sample: str) -> int | None:
+def prior_pv_page(pages: dict[int, str], report: str, sample: str, other_keys: set[str] | frozenset[str] = frozenset(),
+                  single: bool = False) -> int | None:
     """Page du PV annexé d'un ancien rapport. Dans l'ordre :
     1. référence client avec le n° du rapport et le n° du prélèvement (« A315180588_GS CHAMBORD_47 - 9/88 ») ;
     2. référence client « … / E90 - 2/4 » portant le n° du prélèvement, une seule fois dans l'annexe ;
     3. n° voisin lu (« E90 - 2/4 ») : le PV du même lot à la position d'à côté (« ESS - 1/4 », mal lu par l'OCR) ;
-    4. PV d'un seul échantillon titré du n° du rapport (« RAPPORT D'ANALYSE N°A3-WM-16166800 »)."""
+    4. dans le lot titré du n° du rapport, référence finissant par le n° (« …_GS CHAMBORD_8 - 4/88 ») ;
+    5. PV d'un seul échantillon titré du n° du rapport (« RAPPORT D'ANALYSE N°A3-WM-16166800 »)."""
     key = _report_key(report)
     sample = (sample or "").strip()
     if not sample:
@@ -121,7 +123,14 @@ def prior_pv_page(pages: dict[int, str], report: str, sample: str) -> int | None
         hits = {n for n, ref in refs if key in re.sub(r"\D", "", ref) and pattern.search(ref)}
         if len(hits) == 1:
             return hits.pop()
+        # PV unique de plusieurs échantillons : « Référence client : A317214493_1-2061114 (6 ECH) »
+        whole = {n for n, ref in refs if key in re.sub(r"\D", "", ref)}
+        if len(whole) == 1 and not hits:
+            return whole.pop()
     indexed = [(n, ref, m) for n, ref in refs if (m := _INDEXED_REF.search(ref))]
+    # PV d'un lot renuméroté (« 15812263 / E90 ») : jamais un lot d'un autre rapport du dossier (« 14300361 / F1 »)
+    foreign = {k for k in other_keys if k and k != key}
+    indexed = [(n, ref, m) for n, ref, m in indexed if not any(k in re.sub(r"\D", "", ref[:m.start()]) for k in foreign)]
     exact = {n for n, _, m in indexed if m.group(2).upper() == sample.upper()}
     if len(exact) == 1:
         return exact.pop()
@@ -137,6 +146,28 @@ def prior_pv_page(pages: dict[int, str], report: str, sample: str) -> int | None
             if len(twin) == 1:
                 return twin.pop()
     if len(key) >= 6:
+        # Lot titré « RAPPORT D'ANALYSE N°A315180588 » puis PV d'un autre n° de commande labo
+        # (« A315244273_GS CHAMBORD_8 - 4/88 ») : n° de prélèvement en fin de référence, dans ce lot seulement
+        def _title_keys(raw: str) -> str:
+            head = _norm(raw)[:1500]
+            return re.sub(r"\D", "", head) if re.search(r"rapport\s+d['’]\s*analyse", head, re.IGNORECASE) else ""
+        starts = sorted(n for n, raw in pages.items() if key in _title_keys(raw))
+        if starts:
+            bound = min((n for n, raw in pages.items() if n > starts[0]
+                         and any(k in _title_keys(raw) for k in other_keys if k and k != key)), default=10 ** 6)
+            tail = re.compile(rf"[_\s.]{re.escape(sample)}\s*-\s*\d+\s*/\s*\d+", re.IGNORECASE)
+            lot = {n for n, ref in refs if starts[0] < n < bound and tail.search(ref)
+                   and not any(k in re.sub(r"\D", "", ref) for k in other_keys if k and k != key)}
+            if len(lot) == 1:
+                return lot.pop()
+    if single and len(key) >= 6:
+        # Page de résultats du lot (« Contrat N° : A3-WM-16166800 … BULLETIN D'ANALYSE … Référence client »)
+        results = sorted(n for n, raw in pages.items()
+                         if key in re.sub(r"\D", "", _norm(raw)[:1500])
+                         and re.search(r"bulletin\s+d['’]\s*analyse", _norm(raw), re.IGNORECASE)
+                         and re.search(r"r[ée][ft][ée]rence\s+client", _norm(raw), re.IGNORECASE))
+        if len(results) == 1:
+            return results[0]
         titled = sorted(n for n, raw in pages.items()
                         if re.search(r"rapport\s+d['’]\s*analyse", _norm(raw), re.IGNORECASE)
                         and key in re.sub(r"\D", "", _norm(raw)[:1500]))

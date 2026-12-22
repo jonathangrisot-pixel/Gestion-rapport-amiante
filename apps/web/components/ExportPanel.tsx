@@ -160,16 +160,27 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
     const path = `${buildingId}/source-${crypto.randomUUID()}.pdf`;
     const { error: upErr } = await supabase.storage.from(BUCKETS.exports).upload(path, pdfFile, { contentType: "application/pdf" });
     if (upErr) { setBusy(false); setError(upErr.message); return; }
-    const rows = items.map((item) => ({
-      index: item.index,
-      label: `Ligne ${item.index} — ${item.material.material}`.slice(0, 160),
-      anchor: anchorFor(item, anchorField),
-      report_ref: item.material.dossier_number ?? item.document?.dossier_number ?? null,
-      analysis_ref: item.material.lab_ref ?? item.material.sample_ref ?? null,
-    }));
+    const rows = items.map((item) => {
+      // Page du bulletin trouvée par l'appli dans le rapport importé (« Bulletin d'analyse p. 121 … »)
+      const ref = item.material.justification_ref ?? "";
+      const page = /^Bulletin d'analyse p\.\s*(\d+)/.exec(ref);
+      const unsure = page && /ou page suivante/.test(ref);
+      const zpso = /ZPSO #(\d+)/.exec(item.material.source_excerpt ?? "");
+      return {
+        index: item.index,
+        label: `Ligne ${item.index} — ${item.material.sample_ref ? item.material.sample_ref + " — " : ""}${item.material.material}`.slice(0, 160),
+        anchor: anchorFor(item, anchorField),
+        report_ref: item.material.dossier_number ?? item.document?.dossier_number ?? null,
+        analysis_ref: item.material.lab_ref ?? item.material.sample_ref ?? null,
+        document_id: item.material.document_id,
+        target_page: page && !unsure ? Number(page[1]) : null,
+        target_note: unsure ? `page du bulletin incertaine (p. ${page![1]} ou la suivante) : lien à poser à la main` : null,
+        zpso: zpso ? Number(zpso[1]) : null,
+      };
+    });
     const { error: insErr } = await supabase.from("pdf_link_requests").insert({
       building_id: buildingId, source_path: path, min_page: minPage,
-      rows: { eye_text: eyeText.trim() || null, rows },
+      rows: { eye_text: eyeText.trim() || null, file_name: pdfFile.name, rows },
     });
     setBusy(false);
     if (insErr) { await supabase.storage.from(BUCKETS.exports).remove([path]); setError(insErr.message); return; }
@@ -178,8 +189,10 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
     await load();
   }
 
-  async function download(path: string) {
-    const { data, error: err } = await supabase.storage.from(BUCKETS.exports).createSignedUrl(path, 600, { download: true });
+  async function download(path: string, sourceName?: string | null) {
+    // Même nom que le PDF déposé, avec « _liensanalyse » ajouté
+    const name = sourceName ? `${sourceName.replace(/\.pdf$/i, "")}_liensanalyse.pdf` : true;
+    const { data, error: err } = await supabase.storage.from(BUCKETS.exports).createSignedUrl(path, 600, { download: name });
     if (err || !data) { setError(err?.message ?? "Lien indisponible"); return; }
     window.location.href = data.signedUrl;
   }
@@ -282,7 +295,7 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
                       </details>
                     )}
                   </td>
-                  <td>{r.result_path && <button className="btn-ghost text-xs" type="button" onClick={() => void download(r.result_path as string)}>Télécharger</button>}</td>
+                  <td>{r.result_path && <button className="btn-ghost text-xs" type="button" onClick={() => void download(r.result_path as string, (r.rows as { file_name?: string } | null)?.file_name)}>Télécharger</button>}</td>
                 </tr>
               ))}
             </tbody>

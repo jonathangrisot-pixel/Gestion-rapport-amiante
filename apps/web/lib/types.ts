@@ -228,7 +228,7 @@ export interface PdfLinkRequest {
   source_path: string;
   result_path: string | null;
   min_page: number;
-  rows: unknown[];
+  rows: unknown[] | { eye_text?: string | null; file_name?: string | null; rows?: unknown[] };
   status: "pending" | "running" | "done" | "failed";
   attempts: number;
   result: { linked?: number; unlinked?: { index: number; label: string; reason: string }[] } | null;
