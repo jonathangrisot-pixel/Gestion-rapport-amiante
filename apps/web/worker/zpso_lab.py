@@ -30,6 +30,7 @@ class LabRow:
     status: str | None   # AMIANTE / NON_AMIANTE si lisible sans ambiguïté
     fiber: str | None
     by: str              # « client » ou « laboratoire »
+    lab: int | None = None  # n° d'ordre du laboratoire (« 046 »), pour situer une ligne illisible
 
 
 def _norm(text: str) -> str:
@@ -58,7 +59,7 @@ def own_lab_rows(pages: dict[int, str]) -> dict[str, LabRow]:
                 sample, by = lab_no, "laboratoire"
             else:
                 continue
-            rows.setdefault(sample, LabRow(sample, number, status, ", ".join(fibers) or None, by))
+            rows.setdefault(sample, LabRow(sample, number, status, ", ".join(fibers) or None, by, int(lab_no)))
     return rows
 
 
@@ -72,6 +73,9 @@ def guess_page(rows: dict[str, LabRow], sample: str, room: str | None, pages: di
     a, b = before[-1].page, after[0].page
     if a == b:
         return a, True
+    by_lab = _page_from_lab_order(before, after, n)
+    if by_lab is not None and a <= by_lab and (by_lab <= b or by_lab in pages):
+        return by_lab, True
     candidates = [p for p in sorted(pages) if a <= p <= b and re.search(r"Mat[ée]riau", pages[p] or "")]
     if len(candidates) == 1:
         return candidates[0], True
@@ -96,6 +100,35 @@ def guess_page(rows: dict[str, LabRow], sample: str, room: str | None, pages: di
     if per_page >= 2 and count(a) >= per_page and following and count(following[0]) < per_page:
         return following[0], True
     return a, False
+
+
+def _page_from_lab_order(before: list[LabRow], after: list[LabRow], n: int) -> int | None:
+    """Le labo range ses échantillons dans l'ordre, un nombre fixe par page (« 001 à 003 » p. 120, « 004 à 006 »
+    p. 121…). N° labo de la ligne illisible = n° client - écart lu sur la ligne d'avant ; sa page se déduit de cet
+    ordre si toutes les lignes lues du même rapport labo le confirment."""
+    lot = [r for r in before if r.lab is not None]
+    if not lot:
+        return None
+    # Lignes du même rapport labo : n° labo croissants jusqu'à la ligne d'avant
+    i = len(lot) - 1
+    while i > 0 and lot[i - 1].lab < lot[i].lab and lot[i - 1].page <= lot[i].page:
+        i -= 1
+    lot = lot[i:]
+    if len(lot) < 6:
+        return None
+    lab_n = n - (int(lot[-1].sample) - lot[-1].lab)
+    if lab_n <= lot[-1].lab:
+        return None
+    first = min(r.page for r in lot)
+    for k in range(2, 8):
+        if all(r.page == first + (r.lab - 1) // k - (lot[0].lab - 1) // k for r in lot):
+            page = first + (lab_n - 1) // k - (lot[0].lab - 1) // k
+            nxt = next((r for r in after if r.lab is not None), None)
+            # La ligne lue suivante du même rapport labo ne doit pas contredire
+            if nxt is not None and nxt.lab > lab_n and nxt.page != first + (nxt.lab - 1) // k - (lot[0].lab - 1) // k:
+                return None
+            return page
+    return None
 
 
 def _report_key(report: str) -> str:
