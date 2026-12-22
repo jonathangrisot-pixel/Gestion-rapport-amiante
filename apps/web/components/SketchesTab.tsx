@@ -116,7 +116,7 @@ export function SketchesTab({ buildingId, readOnly }: { buildingId: string; read
       <section>
         <h2 className="mb-2 font-semibold">Croquis et plans ({visibleSketches.length})</h2>
         {visibleSketches.length === 0 ? (
-          <p className="text-sm text-slate-500">Aucun croquis isolé. Ils apparaissent à la fin de la passe 3 de chaque PDF.</p>
+          <p className="text-sm text-slate-500">Aucun croquis isolé. Ils apparaissent à la fin de la lecture de chaque PDF.</p>
         ) : (
           <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             {visibleSketches.map((s) => (

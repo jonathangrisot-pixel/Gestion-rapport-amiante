@@ -168,7 +168,7 @@ export function DocumentsPanel({
             document_id: id,
             category: "doublon_fichier",
             severity: "warning",
-            reason: `Fichier identique (même empreinte SHA-256) à « ${duplicateOf.file_name} » déjà importé. Non traité automatiquement.`,
+            reason: `Fichier identique à « ${duplicateOf.file_name} » déjà importé. Non traité automatiquement.`,
           });
           setUpload(idx, {
             state: "duplicate",
@@ -222,10 +222,10 @@ export function DocumentsPanel({
   }
 
   const stateLabel: Record<UploadItem["state"], string> = {
-    hash: "Calcul de l'empreinte…",
+    hash: "Vérification du fichier…",
     upload: "Envoi…",
     register: "Enregistrement…",
-    queued: "Mis en file de traitement",
+    queued: "En attente de lecture",
     duplicate: "Doublon exact",
     error: "Erreur",
   };
@@ -256,8 +256,8 @@ export function DocumentsPanel({
             Choisir des PDF
           </button>
           <p className="mt-2 text-xs text-slate-400">
-            Traitement asynchrone par lots de {batchSize} pages : préparation, passe 1 (texte + OCR/vision), passe 2
-            (recensement), passe 3 (audit croisé).
+            Lecture par paquets de {batchSize} pages : texte et pages scannées, liste des matériaux, puis contrôle croisé
+            avec les bulletins d&apos;analyse.
           </p>
         </div>
       )}
@@ -322,7 +322,7 @@ export function DocumentsPanel({
                           if (
                             bundle &&
                             !window.confirm(
-                              "Relancer toutes les passes ? Les matériaux extraits automatiquement de ce PDF seront recalculés (les corrections manuelles sur ces lignes seront perdues).",
+                              "Relire tout le PDF ? Les matériaux lus automatiquement de ce PDF seront recalculés (les corrections manuelles sur ces lignes seront perdues).",
                             )
                           )
                             return;
@@ -408,7 +408,7 @@ export function DocumentsPanel({
                 </div>
                 {Object.keys(doc.metadata_source ?? {}).length > 0 && (
                   <details className="text-xs text-slate-500">
-                    <summary className="cursor-pointer">Origine des métadonnées</summary>
+                    <summary className="cursor-pointer">Où l&apos;appli a lu le n° de dossier, la date et le type</summary>
                     <ul className="mt-1 space-y-0.5">
                       {Object.entries(doc.metadata_source).map(([k, v]) => (
                         <li key={k}>
@@ -428,7 +428,7 @@ export function DocumentsPanel({
                     onForce={() => {
                       if (
                         window.confirm(
-                          "Continuer sans ces pages ? Chaque lot manquant sera inscrit au journal d'anomalies comme « contrôle manuel obligatoire ».",
+                          "Continuer sans ces pages ? Chaque paquet de pages manquant sera inscrit dans les points à contrôler comme « contrôle manuel obligatoire ».",
                         )
                       )
                         void act(() => supabase.rpc("force_continue_job", { p_job_id: bundle.job.id }));

@@ -18,7 +18,7 @@ export function BuildingTabs({ buildingId, counts }: { buildingId: string; count
     { href: base, label: "Documents & traitements", count: counts.documents },
     { href: `${base}/materiaux`, label: "Matériaux", count: counts.materials },
     { href: `${base}/doublons`, label: "Doublons à trancher", count: counts.duplicates, alert: counts.duplicates > 0 },
-    { href: `${base}/anomalies`, label: "Journal d'anomalies", count: counts.anomalies, alert: counts.anomalies > 0 },
+    { href: `${base}/anomalies`, label: "Points à contrôler", count: counts.anomalies, alert: counts.anomalies > 0 },
     { href: `${base}/croquis`, label: "Croquis & pièces", count: counts.sketches },
     { href: `${base}/export`, label: "Export" },
   ];

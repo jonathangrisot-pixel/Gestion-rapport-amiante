@@ -44,9 +44,9 @@ export const DOCUMENT_STATUS_LABELS: Record<DocumentStatus, string> = {
 };
 
 export const JOB_STATUS_LABELS: Record<JobStatus, string> = {
-  queued: "En file",
+  queued: "En attente",
   running: "En cours",
-  needs_attention: "Lots en échec",
+  needs_attention: "Pages non lues",
   done: "Terminé",
   cancelled: "Annulé",
   failed: "Échec",
@@ -56,7 +56,7 @@ export const PASS_STATUS_LABELS: Record<PassStatus, string> = {
   pending: "En attente",
   running: "En cours",
   done: "Terminée",
-  partial_failed: "Lots en échec",
+  partial_failed: "Pages non lues",
   done_with_errors: "Terminée avec pages manquantes",
   cancelled: "Annulée",
 };
@@ -82,11 +82,11 @@ export const ANOMALY_CATEGORY_LABELS: Record<string, string> = {
   chronologie: "Incohérence chronologique",
   champ_non_precise: "Information non précisée",
   contradiction: "Résultats contradictoires",
-  fusion_conflit: "Conflit de fusion",
+  fusion_conflit: "Désaccord entre deux lignes regroupées",
   page_illisible: "Page illisible",
-  metadonnees: "Métadonnées du rapport",
+  metadonnees: "N° de dossier, date ou type du rapport",
   doublon_fichier: "Fichier en double",
-  lignes_non_extraites: "Lignes de tableau non recensées",
+  lignes_non_extraites: "Lignes de tableau non lues",
   analyse_introuvable: "Résultat d'analyse introuvable",
   prelevement_non_recense: "Prélèvement labo non recensé",
   correction_manuscrite: "Correction manuscrite sur le PDF",

@@ -87,6 +87,13 @@ def guess_page(rows: dict[str, LabRow], sample: str, room: str | None, pages: di
             return b, True
         if count[b] >= per_page > count[a]:
             return a, True
+    # Page des voisins d'avant déjà pleine (autant de lignes lues que les pages les plus remplies) : l'échantillon
+    # est sur la page suivante du bulletin, à condition qu'elle ait encore de la place
+    per_page = max((sum(1 for r in rows.values() if r.page == p) for p in {r.page for r in rows.values()}), default=0)
+    count = lambda p: sum(1 for r in rows.values() if r.page == p)  # noqa: E731
+    following = [p for p in candidates if a < p < b] or ([a + 1] if a + 1 < b and a + 1 in pages else [])
+    if per_page >= 2 and count(a) >= per_page and following and count(following[0]) < per_page:
+        return following[0], True
     return a, False
 
 

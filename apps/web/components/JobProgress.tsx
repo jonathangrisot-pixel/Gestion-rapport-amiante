@@ -41,7 +41,7 @@ export function JobProgress({
             {failedTasks.length > 0 && job.status === "needs_attention" && (
               <>
                 <button className="btn-primary" type="button" onClick={onRetry}>
-                  Relancer les pages en échec ({failedTasks.length} lot{failedTasks.length > 1 ? "s" : ""})
+                  Relire les pages en échec ({failedTasks.length} paquet{failedTasks.length > 1 ? "s" : ""})
                 </button>
                 <button className="btn-secondary" type="button" onClick={onForce}>
                   Continuer sans ces pages
@@ -81,7 +81,7 @@ export function JobProgress({
 
       {failedTasks.length > 0 && (
         <div className="mt-3">
-          <p className="text-xs font-semibold text-red-700">Lots en échec</p>
+          <p className="text-xs font-semibold text-red-700">Pages non lues</p>
           <ul className="text-xs text-red-700">
             {failedTasks.map((t) => (
               <li key={t.id}>

@@ -33,6 +33,8 @@ function anchorFor(item: ExportItem, field: string): string {
   return m.material.slice(0, 25).trim();
 }
 
+const LINK_STATUS: Record<string, string> = { pending: "En attente", running: "En cours", done: "Terminé", failed: "Échec" };
+
 export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId: string; buildingName: string; readOnly: boolean }) {
   const supabase = getBrowserSupabase();
   const [templates, setTemplates] = useState<ExportTemplate[]>([]);
@@ -50,7 +52,8 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
   const [busy, setBusy] = useState(false);
   const [unlinked, setUnlinked] = useState<UnlinkedRow[]>([]);
   const [pdfFile, setPdfFile] = useState<File | null>(null);
-  const [minPage, setMinPage] = useState(122);
+  // Dernière page avant les bulletins du labo : remplie par l'appli (modifiable)
+  const [minPage, setMinPage] = useState<number | null>(null);
   const [anchorField, setAnchorField] = useState("sample_ref");
   const [eyeText, setEyeText] = useState("");
 
@@ -154,6 +157,14 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
     }
   }
 
+  // Première page de bulletin connue dans le rapport importé, moins 1 ; corrigée si besoin dans la case
+  const autoLastTablePage = useMemo(() => {
+    const pages = items.map((it) => /^Bulletin d'analyse p\.\s*(\d+)/.exec(it.material.justification_ref ?? ""))
+      .filter((m): m is RegExpExecArray => !!m).map((m) => Number(m[1]));
+    return pages.length ? Math.max(1, Math.min(...pages) - 1) : 1;
+  }, [items]);
+  const lastTablePage = minPage ?? autoLastTablePage;
+
   async function requestPdfLinks() {
     if (!pdfFile) return;
     setBusy(true); setError(null); setMessage(null);
@@ -179,12 +190,12 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
       };
     });
     const { error: insErr } = await supabase.from("pdf_link_requests").insert({
-      building_id: buildingId, source_path: path, min_page: minPage,
+      building_id: buildingId, source_path: path, min_page: lastTablePage,
       rows: { eye_text: eyeText.trim() || null, file_name: pdfFile.name, rows },
     });
     setBusy(false);
     if (insErr) { await supabase.storage.from(BUCKETS.exports).remove([path]); setError(insErr.message); return; }
-    setMessage("PDF envoyé : les liens sont ajoutés par le worker (suivi ci-dessous).");
+    setMessage("PDF envoyé : l'appli pose les liens, suivi ci-dessous (environ une minute).");
     setPdfFile(null);
     await load();
   }
@@ -229,7 +240,7 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-4 text-sm">
-          <label><input type="checkbox" checked={withLinks} onChange={(e) => setWithLinks(e.target.checked)} /> Hyperliens « petit œil » vers les signets (rapport si n° présent, sinon analyse)</label>
+          <label><input type="checkbox" checked={withLinks} onChange={(e) => setWithLinks(e.target.checked)} /> Liens « œil » vers les repères du document Word (page du rapport si son n° est connu, sinon page de l'analyse)</label>
           <label><input type="checkbox" checked={withHeader} onChange={(e) => setWithHeader(e.target.checked)} /> Inclure l&apos;en-tête dans la copie</label>
         </div>
         <p className="text-xs text-slate-500">
@@ -251,42 +262,43 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
         )}
         {withLinks && bookmarks.length > 0 && (
           <details className="text-sm">
-            <summary className="cursor-pointer">Signets attendus dans votre document Word ({bookmarks.length})</summary>
-            <p className="mt-1 text-xs text-slate-500">Créez ces signets (Insertion › Signet) sur la page de chaque rapport / analyse : les icônes œil pointeront dessus.</p>
+            <summary className="cursor-pointer">Repères à créer dans votre document Word ({bookmarks.length})</summary>
+            <p className="mt-1 text-xs text-slate-500">Dans Word, créez ces repères (menu Insertion › Signet) sur la page de chaque rapport ou analyse : les yeux renverront dessus.</p>
             <ul className="mt-1 grid gap-0.5 text-xs md:grid-cols-2">{bookmarks.map(([b, label]) => <li key={b}><code>{b}</code> → {label}</li>)}</ul>
           </details>
         )}
       </section>
 
       <section className="card space-y-3">
-        <h2 className="font-semibold">Hyperliens « petit œil » dans le PDF final (PyMuPDF)</h2>
+        <h2 className="font-semibold">Liens « œil » vers les analyses dans le PDF final</h2>
         <p className="text-xs text-slate-500">
-          Déposez le PDF final (tableau + annexes). Pour chaque ligne, le worker retrouve la ligne du tableau, pose le lien sur l&apos;icône œil et cible la
-          première page strictement supérieure à la borne contenant le n° de rapport (sinon la référence d&apos;analyse). Les lignes non liées sont listées.
+          Déposez votre PDF final complet (tableaux et bulletins). Pour chaque ligne du tableau, l&apos;appli pose le lien sur l&apos;œil et le fait pointer
+          vers la page du bulletin d&apos;analyse. Les lignes qu&apos;elle ne peut pas relier sans doute sont listées, pour les faire à la main.
         </p>
         <div className="grid gap-3 md:grid-cols-4">
           <input type="file" accept="application/pdf" className="input md:col-span-2" onChange={(e) => setPdfFile(e.target.files?.[0] ?? null)} />
-          <label className="block text-sm"><span className="text-xs text-slate-500">Cible après la page (borne minimale)</span>
-            <input type="number" min={1} className="input" value={minPage} onChange={(e) => setMinPage(Math.max(1, Number(e.target.value) || 1))} />
+          <label className="block text-sm"><span className="text-xs text-slate-500">Dernière page avant les bulletins du labo</span>
+            <input type="number" min={1} className="input" value={lastTablePage} onChange={(e) => setMinPage(Math.max(1, Number(e.target.value) || 1))} />
+            <span className="text-xs text-slate-400">{minPage === null ? "Remplie par l'appli : corrigez-la si besoin." : "Valeur saisie à la main."}</span>
           </label>
-          <label className="block text-sm"><span className="text-xs text-slate-500">Repérer la ligne par</span>
+          <label className="block text-sm"><span className="text-xs text-slate-500">Retrouver la ligne du tableau par (si le PDF n&apos;a pas de colonne ZPSO)</span>
             <select className="input" value={anchorField} onChange={(e) => setAnchorField(e.target.value)}>
               {ANCHOR_FIELDS.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}
             </select>
           </label>
-          <label className="block text-sm md:col-span-2"><span className="text-xs text-slate-500">Texte de l&apos;icône œil dans le PDF (facultatif, ex. « 👁 »)</span>
+          <label className="block text-sm md:col-span-2"><span className="text-xs text-slate-500">Symbole de l&apos;œil s&apos;il est écrit en texte (facultatif, ex. « 👁 »). Inutile si l&apos;œil est une image Word.</span>
             <input className="input" value={eyeText} onChange={(e) => setEyeText(e.target.value)} />
           </label>
         </div>
         <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly} onClick={() => void requestPdfLinks()}>Générer le PDF avec liens</button>
         {linkRequests.length > 0 && (
           <table className="table-base">
-            <thead><tr><th>Demande</th><th>Statut</th><th>Résultat</th><th></th></tr></thead>
+            <thead><tr><th>Demande</th><th>État</th><th>Résultat</th><th></th></tr></thead>
             <tbody>
               {linkRequests.map((r) => (
                 <tr key={r.id}>
-                  <td className="text-xs">{formatDateTime(r.created_at)} · cible &gt; p. {r.min_page}</td>
-                  <td className="text-xs">{r.status}{r.last_error ? ` — ${r.last_error}` : ""}</td>
+                  <td className="text-xs">{formatDateTime(r.created_at)} · bulletins après la p. {r.min_page}</td>
+                  <td className="text-xs">{LINK_STATUS[r.status] ?? r.status}{r.last_error ? ` — ${r.last_error.replace(/^\w+Error: /, "")}` : ""}</td>
                   <td className="text-xs">
                     {r.result ? `${r.result.linked ?? 0} lien(s)` : "—"}
                     {r.result?.unlinked && r.result.unlinked.length > 0 && (

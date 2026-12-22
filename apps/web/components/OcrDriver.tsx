@@ -229,7 +229,7 @@ export function OcrDriver() {
             },
             { onConflict: "document_id,page_number" },
           );
-          if (saveError) throw new Error(`Enregistrement OCR impossible : ${saveError.message}`);
+          if (saveError) throw new Error(`Enregistrement de la lecture des pages scannées impossible : ${saveError.message}`);
           if (text.length >= MIN_USEFUL_CHARS && confidence >= MIN_USEFUL_CONFIDENCE) useful += 1;
           setStatus({ kind: "working", file: doc.file_name, done: i + 1, total: pages.length });
         }
@@ -240,7 +240,7 @@ export function OcrDriver() {
       if (useful === 0 && !(await waitingForOcr(doc.id))) {
         setStatus({
           kind: "notice",
-          text: `Pages scannées de « ${doc.file_name} » : aucun texte lisible par l'OCR, contrôle visuel nécessaire.`,
+          text: `Pages scannées de « ${doc.file_name} » : aucun texte lisible, contrôle visuel nécessaire.`,
         });
         return;
       }
@@ -260,11 +260,11 @@ export function OcrDriver() {
         pages.map((p) => ({ document_id: p.document_id, building_id: p.building_id, page_number: p.page_number, text: "", confidence: 0, engine: "tesseract.js" })),
         { onConflict: "document_id,page_number", ignoreDuplicates: true },
       );
-      if (error) throw new Error(`Enregistrement OCR impossible : ${error.message}`);
+      if (error) throw new Error(`Enregistrement de la lecture des pages scannées impossible : ${error.message}`);
       const notice = await reanalyse(documentId, doc?.file_name ?? "rapport");
       setStatus({
         kind: "notice",
-        text: notice ?? `OCR impossible sur « ${doc?.file_name ?? "rapport"} » : analyse lancée sans le texte des pages scannées (à contrôler visuellement).`,
+        text: notice ?? `Lecture des pages scannées impossible sur « ${doc?.file_name ?? "rapport"} » : analyse lancée sans le texte des pages scannées (à contrôler visuellement).`,
       });
     }
 
@@ -284,7 +284,7 @@ export function OcrDriver() {
         });
         schedule(ran ? 0 : IDLE_CHECK_MS);
       } catch (err) {
-        setStatus({ kind: "error", text: err instanceof Error ? err.message : "Erreur OCR" });
+        setStatus({ kind: "error", text: err instanceof Error ? err.message : "Erreur de lecture des pages scannées" });
         const failed = current;
         current = null;
         if (failed) {
@@ -319,7 +319,7 @@ export function OcrDriver() {
       className={`max-w-md truncate rounded px-2 py-0.5 text-xs ${status.kind === "error" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}
       title={status.text}
     >
-      {status.kind === "error" ? `OCR en pause : ${status.text}` : status.text}
+      {status.kind === "error" ? `Lecture des pages scannées en pause : ${status.text}` : status.text}
     </span>
   );
 }

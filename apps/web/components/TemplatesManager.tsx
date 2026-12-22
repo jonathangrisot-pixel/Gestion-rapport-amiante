@@ -132,9 +132,9 @@ export function TemplatesManager({ userId }: { userId: string }) {
               <input type="number" min={1} className="input" value={draft.header_row} onChange={(e) => setDraft({ ...draft, header_row: Math.max(1, Number(e.target.value) || 1) })} /></label>
             <label className="block text-sm"><span className="text-xs text-slate-500">Première ligne de données (ligne modèle de style)</span>
               <input type="number" min={1} className="input" value={draft.start_row} onChange={(e) => setDraft({ ...draft, start_row: Math.max(1, Number(e.target.value) || 1) })} /></label>
-            <label className="block text-sm"><span className="text-xs text-slate-500">Préfixe signets rapports</span>
+            <label className="block text-sm"><span className="text-xs text-slate-500">Début du nom des repères Word (rapports)</span>
               <input className="input" value={draft.bookmarkPrefixReport} onChange={(e) => setDraft({ ...draft, bookmarkPrefixReport: e.target.value })} /></label>
-            <label className="block text-sm"><span className="text-xs text-slate-500">Préfixe signets analyses</span>
+            <label className="block text-sm"><span className="text-xs text-slate-500">Début du nom des repères Word (analyses)</span>
               <input className="input" value={draft.bookmarkPrefixAnalysis} onChange={(e) => setDraft({ ...draft, bookmarkPrefixAnalysis: e.target.value })} /></label>
           </div>
           <p className="text-xs text-slate-500">
@@ -144,7 +144,7 @@ export function TemplatesManager({ userId }: { userId: string }) {
           </p>
 
           <table className="table-base">
-            <thead><tr><th>Cible ({draft.format === "xlsx" ? "lettre" : "n° cellule"})</th><th>Champ exporté</th><th>Libellé</th><th></th></tr></thead>
+            <thead><tr><th>Colonne ({draft.format === "xlsx" ? "lettre" : "n° de colonne"})</th><th>Champ exporté</th><th>Libellé</th><th></th></tr></thead>
             <tbody>
               {draft.columns.map((c, i) => (
                 <tr key={i}>
