@@ -366,6 +366,10 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
                 except Exception:  # noqa: BLE001 - sans lui, la page n'est pas reconnue et la ligne est signalée
                     log.warning("Rapport importé %s introuvable pour les liens", document_id)
                     source_pdf[document_id] = None
+        if rows and not any("target_page" in r for r in rows):
+            # Demande envoyée par une ancienne version de la page (onglet pas rechargé) : sans page de bulletin,
+            # les liens seraient faux. On le dit plutôt que de produire un PDF à moitié lié.
+            raise RuntimeError("Page de l'appli pas à jour : recharge-la (Ctrl+F5 ou Cmd+Maj+R) puis relance la demande.")
         data, result = add_links(tmp, rows, int(req.get("min_page") or 1), eye_text, source_pdf)
     finally:
         os.remove(tmp)
