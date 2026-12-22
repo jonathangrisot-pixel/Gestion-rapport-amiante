@@ -208,7 +208,14 @@ def _zpso_eyes(pdf: pymupdf.Document, eyes: dict[int, list[pymupdf.Rect]]) -> di
             continue
         nums = [(int(w[4]), (w[1] + w[3]) / 2) for w in words
                 if re.fullmatch(r"\d{1,3}", w[4]) and column[0] <= (w[0] + w[2]) / 2 <= column[1]]
-        for eye in eyes[pno]:
+        ordered = sorted(eyes[pno], key=lambda e: e.y0)
+        nums.sort(key=lambda nv: nv[1])
+        # Autant d'yeux que de n° de ZPSO sur la page : une ligne = un œil, dans l'ordre
+        if len(nums) == len(ordered) and all(abs(n[1] - (e.y0 + e.y1) / 2) < 50 for n, e in zip(nums, ordered)):
+            for (n, _), eye in zip(nums, ordered):
+                found.setdefault(n, (pno, eye))
+            continue
+        for eye in ordered:
             y = (eye.y0 + eye.y1) / 2
             near = min(nums, key=lambda nv: abs(nv[1] - y), default=None)
             if near is None or abs(near[1] - y) > 30:
@@ -291,6 +298,8 @@ def add_links(pdf_bytes_path: str, rows: list[dict[str, Any]], min_page: int, ey
                 pdf[ze[0]].insert_link({"kind": pymupdf.LINK_GOTO, "from": ze[1], "page": target,
                                         "to": pymupdf.Point(0, 0), "zoom": 0})
                 placed = True
+            elif zpso_eyes and row.get("zpso"):
+                pass  # le PDF a ses yeux : on n'en dessine pas un autre ailleurs, la ligne est signalée
             elif zp is not None:
                 pno, y_mid, right = zp
                 page = pdf[pno]
@@ -320,7 +329,8 @@ def add_links(pdf_bytes_path: str, rows: list[dict[str, Any]], min_page: int, ey
                 linked += 1
             else:
                 unlinked.append({"index": index, "label": label,
-                                 "reason": (f"ZPSO {row['zpso']} non retrouvée" if row.get("zpso") else f"Ligne « {anchor} » non retrouvée")
+                                 "reason": (f"œil de la ZPSO {row['zpso']} non retrouvé" if row.get("zpso") and zpso_eyes
+                                  else f"ZPSO {row['zpso']} non retrouvée" if row.get("zpso") else f"Ligne « {anchor} » non retrouvée")
                                  + f" dans les pages 1 à {table_last}"})
         data = pdf.tobytes(garbage=3, deflate=True)
     finally:
