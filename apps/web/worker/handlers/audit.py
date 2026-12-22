@@ -313,7 +313,8 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
     for m in materials:
         m = {**m, "justification_ref": fresh.get(m["id"], m.get("justification_ref"))}
         # Lien déjà posé : on garde, sauf PV antérieur, recalculé à chaque relecture (règles améliorées)
-        if (m.get("justification_ref") or "").startswith("Bulletin") and "(PV antérieur" not in m["justification_ref"]:
+        if (m.get("justification_ref") or "").startswith("Bulletin") and "(PV antérieur" not in m["justification_ref"] \
+                and "(ou page suivante)" not in m["justification_ref"]:
             continue
         ref = (m.get("sample_ref") or "").strip()
         update: dict[str, Any] = {}
