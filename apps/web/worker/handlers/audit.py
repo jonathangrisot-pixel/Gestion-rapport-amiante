@@ -283,6 +283,10 @@ def _dedupe_rooms(ctx: WorkerContext, document: dict[str, Any]) -> int:
     return len(remove)
 
 
+# « Rapport antérieur X » ou lien déjà posé « Bulletin d'analyse p. N (PV antérieur, rapport X) »
+_ORIGIN = re.compile(r"^Rapport ant[ée]rieur\s+(.+)$|\(PV ant[ée]rieur, rapport (.+)\)$")
+
+
 def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, Any]],
                         materials: list[dict[str, Any]]) -> None:
     """Rapport par ZPSO : chaque fiche reçoit la page de son bulletin (labo du rapport ou PV antérieur annexé),
@@ -295,11 +299,11 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
     # Références à jour : le recoupement des bulletins vient de relier certaines lignes
     fresh = {r["id"]: r.get("justification_ref") for r in ctx.db.select("materials", "id, justification_ref",
                                                                          document_id=audit.document["id"])}
-    origins = [re.match(r"Rapport ant[ée]rieur\s+(.+)$", fresh.get(m["id"]) or "") for m in materials]
+    origins = [_ORIGIN.search(fresh.get(m["id"]) or "") for m in materials]
     per_report: dict[str, int] = {}
     for o in origins:
         if o:
-            per_report[o.group(1)] = per_report.get(o.group(1), 0) + 1
+            per_report[o[1] or o[2]] = per_report.get(o[1] or o[2], 0) + 1
     keys = {_report_key(r) for r in per_report}
     # PV antérieurs : toutes les pages après le rapport du labo (une page de garde de PV n'est pas toujours vue
     # comme page laboratoire)
@@ -308,7 +312,8 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
     missing: list[str] = []
     for m in materials:
         m = {**m, "justification_ref": fresh.get(m["id"], m.get("justification_ref"))}
-        if (m.get("justification_ref") or "").startswith("Bulletin"):
+        # Lien déjà posé : on garde, sauf PV antérieur, recalculé à chaque relecture (règles améliorées)
+        if (m.get("justification_ref") or "").startswith("Bulletin") and "(PV antérieur" not in m["justification_ref"]:
             continue
         ref = (m.get("sample_ref") or "").strip()
         update: dict[str, Any] = {}
@@ -336,12 +341,13 @@ def _link_zpso_evidence(audit: Audit, ctx: WorkerContext, pages: list[dict[str, 
                 update["fiber_type"] = row.fiber
             linked += 1
         else:
-            origin = re.match(r"Rapport ant[ée]rieur\s+(.+)$", m.get("justification_ref") or "")
-            page = (prior_pv_page(annex, origin.group(1), ref, keys, per_report.get(origin.group(1), 0) == 1)
+            origin = _ORIGIN.search(m.get("justification_ref") or "")
+            report = (origin[1] or origin[2]) if origin else None
+            page = (prior_pv_page(annex, report, ref, keys, per_report.get(report, 0) == 1)
                     if origin and ref else None)
             if page is None:
                 continue
-            update["justification_ref"] = f"Bulletin d'analyse p. {page} (PV antérieur, rapport {origin.group(1)})"
+            update["justification_ref"] = f"Bulletin d'analyse p. {page} (PV antérieur, rapport {report})"
             prior += 1
         ctx.db.table("materials").update(update).eq("id", m["id"]).execute()
     audit.add("metadonnees", "info",
