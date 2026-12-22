@@ -113,8 +113,8 @@ def _page_from_lab_order(before: list[LabRow], after: list[LabRow], n: int) -> i
     i = len(lot) - 1
     while i > 0 and lot[i - 1].lab < lot[i].lab and lot[i - 1].page <= lot[i].page:
         i -= 1
-    lot = lot[i:]
-    if len(lot) < 6:
+    lot = lot[i:][-9:]  # les dernières lignes lues (3 pages environ) : une page plus chargée plus haut ne gêne pas
+    if len(lot) < 5:
         return None
     lab_n = n - (int(lot[-1].sample) - lot[-1].lab)
     if lab_n <= lot[-1].lab:
