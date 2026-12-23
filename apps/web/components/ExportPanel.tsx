@@ -164,6 +164,9 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
     return pages.length ? Math.max(1, Math.min(...pages) - 1) : 1;
   }, [items]);
   const lastTablePage = minPage ?? autoLastTablePage;
+  // Sans matériaux lus (ou sans bulletin relié), l'outil n'a aucune cible : on le dit avant l'envoi
+  const linkReady: "ok" | "empty" | "no_bulletin" = items.length === 0 ? "empty"
+    : items.some((it) => /^Bulletin d'analyse p\./.test(it.material.justification_ref ?? "")) ? "ok" : "no_bulletin";
 
   async function requestPdfLinks() {
     if (!pdfFile) return;
@@ -290,7 +293,19 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
             <input className="input" value={eyeText} onChange={(e) => setEyeText(e.target.value)} />
           </label>
         </div>
-        <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly} onClick={() => void requestPdfLinks()}>Générer le PDF avec liens</button>
+        {linkReady === "empty" && (
+          <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
+            Ce bâtiment n&apos;a encore aucun matériau : l&apos;appli ne sait pas où sont les bulletins. Importez d&apos;abord votre PDF final
+            dans l&apos;onglet « Documents &amp; traitements », attendez la fin de la lecture, puis revenez ici déposer ce même PDF.
+          </p>
+        )}
+        {linkReady === "no_bulletin" && (
+          <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
+            Aucun matériau n&apos;est relié à un bulletin d&apos;analyse pour l&apos;instant (lecture en cours, ou rapport sans bulletins) :
+            les liens ne peuvent pas être posés. Attendez la fin de la lecture du rapport, puis relancez.
+          </p>
+        )}
+        <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly || linkReady !== "ok"} onClick={() => void requestPdfLinks()}>Générer le PDF avec liens</button>
         {linkRequests.length > 0 && (
           <table className="table-base">
             <thead><tr><th>Demande</th><th>État</th><th>Résultat</th><th></th></tr></thead>

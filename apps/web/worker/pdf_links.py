@@ -366,6 +366,9 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
                 except Exception:  # noqa: BLE001 - sans lui, la page n'est pas reconnue et la ligne est signalée
                     log.warning("Rapport importé %s introuvable pour les liens", document_id)
                     source_pdf[document_id] = None
+        if not rows:
+            raise RuntimeError("Aucun matériau dans ce bâtiment : importez d'abord le PDF final dans « Documents & traitements », "
+                               "attendez la fin de la lecture, puis relancez les liens.")
         if rows and not any("target_page" in r for r in rows):
             # Demande envoyée par une ancienne version de la page (onglet pas rechargé) : sans page de bulletin,
             # les liens seraient faux. On le dit plutôt que de produire un PDF à moitié lié.
