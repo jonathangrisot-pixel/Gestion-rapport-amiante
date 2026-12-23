@@ -101,11 +101,14 @@ def analyse_page(
     page_area = abs(page.rect)
     large_image = False
     image_cover = 0.0
+    strip_cover = 0.0  # scan découpé en bandes horizontales (une image par bande, sur toute la largeur)
     try:
         for info in page.get_image_info():
             bbox = pymupdf.Rect(info.get("bbox", (0, 0, 0, 0)))
             if page_area > 0:
                 image_cover = max(image_cover, abs(bbox & page.rect) / page_area)
+                if bbox.width > 0.5 * page.rect.width:
+                    strip_cover += abs(bbox & page.rect) / page_area
         large_image = image_cover > 0.35
     except Exception as exc:  # noqa: BLE001
         result.notes.append(f"Analyse des images impossible : {exc}")
@@ -113,13 +116,14 @@ def analyse_page(
     # Page scannée : peu de texte natif (souvent seulement l'en-tête) et une image couvrant la page
     # Longueur utile : le texte trié par position est complété d'espaces d'alignement
     native_len = len(re.sub(r"\s+", " ", result.native_text))
+    image_cover_any = max(image_cover, min(strip_cover, 1.0))
     scanned_image = (native_len < 700 and (
-        image_cover > 0.4
+        image_cover_any > 0.4
         # bulletin d'analyse collé en image sous le titre de section, parfois en petit format
         or (image_cover > 0.2 and re.search(r"bulletin\s+d['’]\s*analyse", result.native_text, re.IGNORECASE) is not None)
     )) or (
         # en-tête de rapport répété sur chaque page (≈ 800 caractères) au-dessus d'un PV de laboratoire en image
-        native_len < 900 and image_cover > 0.45
+        native_len < 900 and image_cover_any > 0.45
     )
     if (native_len < ocr_min_chars or scanned_image) and ocr_enabled:
         try:
