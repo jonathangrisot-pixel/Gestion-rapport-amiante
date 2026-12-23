@@ -14,8 +14,8 @@ from typing import Any
 
 import pymupdf
 
-TOK = re.compile(r"(?<![A-Z0-9])([A-Z]{1,2})[\s-]?([0-9O]{1,4})(?![0-9])")
-LAB = re.compile(r"(?i)(?:chantillon[\s-]*client|r[ée]f[ée]rence\s+client|r[ée]f\.?\s*client)\s*[:;,.]?\s*([A-Za-z0-9|]{1,8})")
+TOK = re.compile(r"(?<![A-Z0-9])([A-Z]{1,2})[\s-]?([0-9O]{1,4})(?![0-9A-Z])")
+LAB = re.compile(r"(?i)(?:chantillon[\s-]*(?:[cd][a-zé]{1,4}n?t)|r[ée]f[ée]rence\s+client|r[ée]f\.?\s*client)\s*[:;,.]?[\s.…_-]*([A-Za-z0-9|]{1,8})")
 # Confusions courantes de l'OCR dans un n° (le S peut être un 5 ou un 8 : on ne le lit pas)
 FIX = str.maketrans({"O": "0", "D": "0", "Q": "0", "B": "8", "I": "1", "L": "1", "|": "1", "Z": "2", "G": "6", "T": "7"})
 OWN_REF = re.compile(r"R[ée]f\.?\s*:\s*([A-Z]{2,4}-[A-Z0-9]+-\d{4}-\d{3})")
@@ -142,6 +142,16 @@ def _lab_ids(t: str) -> set[str]:
     return out
 
 
+def _lev(a: str, b: str) -> int:
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1]
+
+
 def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, Any]], own_ref: str,
             first_annex: int) -> dict[int, tuple[int, str]]:
     """Page du bulletin (1-based) pour chaque ligne sûre : {index de ligne: (page, comment)}.
@@ -158,21 +168,36 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
         return len(re.sub(r"\s+", " ", t))
 
     # Pages intercalaires : n° du dossier en en-tête et presque rien d'autre
-    seps = {p for p in range(first_annex, last + 1) if own_ref in native[p] and short(native[p]) < 260 and short(ocr[p]) < 400}
+    # (texte natif, ou image lue par l'OCR : « Rapport d'analyses — dossier n° … »)
+    title = re.compile(r"(?i)rapport\s+d.analyses?\s+dossier\s+n")
+
+    def is_sep(p: int) -> bool:
+        if short(native[p]) >= 260:
+            return False
+        if own_ref in native[p] and short(ocr[p]) < 400:
+            return True
+        return bool(title.search(ocr[p])) and short(ocr[p]) < 800
+
+    seps = {p for p in range(first_annex, last + 1) if is_sep(p)}
     sections: list[list[int]] = []
+    heads: list[str] = []
     cur: list[int] = []
+    head = ""
     for p in range(first_annex, last + 1):
         if p in seps:
             if cur:
                 sections.append(cur)
+                heads.append(head)
             cur = []
+            head = text(p)  # l'intercalaire nomme souvent le rapport qui suit
         else:
             cur.append(p)
     if cur:
         sections.append(cur)
+        heads.append(head)
     if not sections:
         return {}
-    sec_text = [_norm(" ".join(text(p) for p in s)) for s in sections]
+    sec_text = [_norm(heads[i] + " " + " ".join(text(p) for p in s)) for i, s in enumerate(sections)]
     sec_alnum = [_alnum(t) for t in sec_text]
 
     items = []
@@ -202,6 +227,19 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
             sum(a != b for a, b in zip(n, kk)) <= 2 for n in re.findall(r"\d{%d}" % len(kk), re.sub(r"(?<=\d) (?=\d)", "", t)))]
         if len(cands) == 1:
             assign[k] = cands
+    # Intercalaire « dossier n° 14 1929 954 » mal lu : n° proche (2 erreurs au plus) d'un rapport non placé
+    for k in groups:
+        kk = _alnum(k)
+        if k in assign or len(kk) < 6:
+            continue
+        taken = {i for v in assign.values() for i in v}
+        cands = []
+        for i, h in enumerate(heads):
+            found = re.search(r"(?i)dossier\s+n\S*\s*:?\s*([A-Z0-9 -]{6,24})", h)
+            if i not in taken and found and _lev(_alnum(found.group(1)), kk) <= 2:
+                cands.append(i)
+        if len(cands) == 1:
+            assign[k] = cands
     used = {i for v in assign.values() for i in v}
     free = [i for i in range(len(sections)) if i not in used]
 
@@ -216,21 +254,7 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
     def pages_of(k: str) -> list[int]:
         return [p for i in assign.get(k, []) for p in sections[i]]
 
-    # 1) n° de prélèvement trouvé sur une seule page du rapport
-    for k, its in groups.items():
-        pages = pages_of(k)
-        if not pages:
-            continue
-        rc = recap_pages(pages, its)
-        for it in its:
-            if not it["s"]:
-                continue
-            cand = [p for p in pages if it["s"] in tokens[p]]
-            if len(cand) > 1:
-                cand = [p for p in cand if p not in rc] or cand
-            if len(cand) == 1:
-                res[it["i"]] = (cand[0], "n° de prélèvement")
-    # 2) « Réf échantillon client : P0005 »
+    # 1) « Réf échantillon client : P0005 » (le plus sûr)
     for k, its in groups.items():
         pages = pages_of(k)
         for it in its:
@@ -239,18 +263,37 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
             cand = [p for p in pages if it["s"] in lab_ids[p]]
             if len(cand) == 1:
                 res[it["i"]] = (cand[0], "référence client du bulletin")
+    # 2) n° de prélèvement trouvé sur une seule page du rapport
+    for k, its in groups.items():
+        pages = pages_of(k)
+        if not pages:
+            continue
+        rc = recap_pages(pages, its)
+        for it in its:
+            if it["i"] in res or not it["s"]:
+                continue
+            cand = [p for p in pages if it["s"] in tokens[p]]
+            if len(cand) > 1:
+                cand = [p for p in cand if p not in rc] or cand
+            if len(cand) == 1:
+                res[it["i"]] = (cand[0], "n° de prélèvement")
     # 3) n° collé à la référence du dossier (« 10-001 », « _002 ») ; bulletins au nom de ce dossier compris
     for k, its in groups.items():
         pages = pages_of(k)
+        tails = {_alnum(k)[-2:]}
         if k.startswith(own_ref[:4]):
-            pages += [p for i in free for p in sections[i] if _alnum(own_ref) in _alnum(ocr.get(p, ""))]
+            extra = [p for i in free for p in sections[i] if _alnum(own_ref) in _alnum(ocr.get(p, ""))]
+            if extra:
+                pages += extra
+                tails.add(_alnum(own_ref)[-2:])
         for it in its:
             if it["i"] in res or not it["s"]:
                 continue
             m = re.match(r"^[A-Z]{1,2}(\d+)$", it["s"])
             if not m:
                 continue
-            pat = re.compile(r"[-_]%03d(?![0-9])" % int(m.group(1)))
+            # fin du n° de dossier + n° du prélèvement : « …2610-0 09-001 », « 093509_001 »
+            pat = re.compile(r"(?:%s)\s?[-_]\s?%03d(?![0-9])" % ("|".join(sorted(tails)), int(m.group(1))))
             cand = [p for p in pages if pat.search(text(p).upper().replace("O", "0"))]
             if len(cand) > 1:
                 cand = [p for p in cand if re.search(r"AMIANTE|CHRYSOTILE", text(p).upper())]
