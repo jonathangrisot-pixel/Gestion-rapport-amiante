@@ -341,6 +341,47 @@ def add_links(pdf_bytes_path: str, rows: list[dict[str, Any]], min_page: int, ey
     return data, {"linked": linked, "unlinked": unlinked}
 
 
+def add_table_links(pdf_path: str, eye_text: str | None, ocr_text: dict[int, str], min_page: int) -> tuple[bytes, dict[str, Any]] | None:
+    """Dossier final en tableau (n° de rapport antérieur + n° de prélèvement par ligne, bulletins annexés).
+
+    Renvoie None si le PDF n'a pas ce format. Les pages des bulletins scannés sont lues grâce à ocr_text
+    (lecture des pages scannées faite dans le navigateur), par n° de page (1-based).
+    """
+    from . import table_links
+
+    pdf = open_pdf(pdf_path)
+    try:
+        last = min(min_page, pdf.page_count) if min_page > 1 else pdf.page_count
+        drawn = _drawn_eyes(pdf, last)
+        eyes = {pno: _eye_rects(pdf[pno], eye_text, drawn.get(pno)) for pno in range(last)}
+        rows = table_links.table_rows(pdf, eyes, last)
+        if len([r for r in rows if r["rep"] or r["own"]]) < 3:
+            return None
+        own_ref = table_links.own_reference(pdf)
+        if not own_ref:
+            return None
+        first_annex = (min_page if min_page > 1 else max(r["page"] for r in rows) + 1) + 1
+        native = {p + 1: pdf[p].get_text() for p in range(pdf.page_count)}
+        found = table_links.resolve(native, ocr_text, rows, own_ref, first_annex)
+        linked = 0
+        unlinked: list[dict[str, Any]] = []
+        for i, row in enumerate(rows):
+            sample = row["smp"] if row["rep"] else row["own"]
+            label = f"Ligne {i + 1} — p. {row['page'] + 1} — {row['own'] or '?'}" + (f" (rapport {row['rep']}, {row['smp']})" if row["rep"] else "")
+            if i not in found:
+                unlinked.append({"index": i + 1, "label": label[:160],
+                                 "reason": f"Bulletin de « {sample or '?'} » non retrouvé avec certitude : lien à poser à la main"})
+                continue
+            page_no, _how = found[i]
+            pdf[row["page"]].insert_link({"kind": pymupdf.LINK_GOTO, "from": row["rect"], "page": page_no - 1,
+                                          "to": pymupdf.Point(0, 0), "zoom": 0})
+            linked += 1
+        data = pdf.tobytes(garbage=3, deflate=True)
+    finally:
+        pdf.close()
+    return data, {"linked": linked, "unlinked": unlinked, "format": "tableau", "min_page_used": first_annex - 1}
+
+
 def rows_from_document(db: Database, document_id: str) -> list[dict[str, Any]]:
     """Lignes à relier d'après le rapport lu par l'appli (même contenu que la page Export envoie)."""
     try:
@@ -411,15 +452,27 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
                 except Exception:  # noqa: BLE001 - sans lui, la page n'est pas reconnue et la ligne est signalée
                     log.warning("Rapport importé %s introuvable pour les liens", document_id)
                     source_pdf[document_id] = None
-        if not rows:
+        table_result = None
+        if wait_doc and not any(r.get("target_page") for r in rows):
+            # Dossier final en tableau (rapport antérieur + n° de prélèvement) : on lit les bulletins annexés
+            ocr_rows = (db.table("page_ocr").select("page_number, text").eq("document_id", wait_doc)
+                        .execute().data or [])
+            ocr_text = {int(r["page_number"]): r.get("text") or "" for r in ocr_rows}
+            manual = int(req.get("min_page") or 1)
+            table_result = add_table_links(tmp, eye_text, ocr_text, manual)
+        if table_result is not None:
+            data, result = table_result
+            rows = []
+        elif not rows:
             raise RuntimeError("Aucun matériau dans ce bâtiment : importez d'abord le PDF final dans « Documents & traitements », "
                                "attendez la fin de la lecture, puis relancez les liens.")
-        if rows and not any("target_page" in r for r in rows):
+        if table_result is None and rows and not any("target_page" in r for r in rows):
             # Demande envoyée par une ancienne version de la page (onglet pas rechargé) : sans page de bulletin,
             # les liens seraient faux. On le dit plutôt que de produire un PDF à moitié lié.
             raise RuntimeError("Page de l'appli pas à jour : recharge-la (Ctrl+F5 ou Cmd+Maj+R) puis relance la demande.")
-        data, result = add_links(tmp, rows, min_page, eye_text, source_pdf)
-        result["min_page_used"] = min_page
+        if table_result is None:
+            data, result = add_links(tmp, rows, min_page, eye_text, source_pdf)
+            result["min_page_used"] = min_page
     finally:
         os.remove(tmp)
 
