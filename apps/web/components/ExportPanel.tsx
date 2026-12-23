@@ -6,7 +6,7 @@ import { collectLinks, type UnlinkedRow } from "@/lib/export/anchors";
 import { DEFAULT_COLUMNS, FIELD_MAP, buildItems, type ExportItem } from "@/lib/export/fields";
 import { buildWordHtml } from "@/lib/export/html";
 import { STATUS_LABELS, formatDateTime } from "@/lib/labels";
-import { BUCKETS } from "@/lib/pipeline";
+import { BUCKETS, PIPELINE_PASSES, pdfPath, pipelineBatchSize } from "@/lib/pipeline";
 import { getBrowserSupabase } from "@/lib/supabase/client";
 import type {
   DocumentRow,
@@ -165,8 +165,50 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
   }, [items]);
   const lastTablePage = minPage ?? autoLastTablePage;
   // Sans matériaux lus (ou sans bulletin relié), l'outil n'a aucune cible : on le dit avant l'envoi
-  const linkReady: "ok" | "empty" | "no_bulletin" = items.length === 0 ? "empty"
-    : items.some((it) => /^Bulletin d'analyse p\./.test(it.material.justification_ref ?? "")) ? "ok" : "no_bulletin";
+  const linkReady: "ok" | "empty" | "no_bulletin" = materials.length === 0 ? "empty"
+    : materials.some((m) => /^Bulletin d'analyse p\./.test(m.justification_ref ?? "")) ? "ok" : "no_bulletin";
+
+  /** Sans rien d'importé : l'appli lit d'abord ce PDF (comme un import), puis pose les liens quand la lecture est finie. */
+  async function readThenLink() {
+    if (!pdfFile) return;
+    setBusy(true); setError(null); setMessage(null);
+    try {
+      const buf = await pdfFile.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-256", buf);
+      const hash = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+      // Même fichier déjà lu dans ce bâtiment : on ne le relit pas
+      let documentId = documents.find((d) => d.sha256 === hash && !d.duplicate_of)?.id ?? null;
+      if (!documentId) {
+        documentId = crypto.randomUUID();
+        const docPath = pdfPath(buildingId, documentId);
+        const { error: upErr } = await supabase.storage.from(BUCKETS.pdfs).upload(docPath, pdfFile, { contentType: "application/pdf" });
+        if (upErr) throw new Error(upErr.message);
+        const { error: insErr } = await supabase.from("documents").insert({
+          id: documentId, building_id: buildingId, file_name: pdfFile.name, storage_path: docPath, file_size: pdfFile.size, sha256: hash,
+        });
+        if (insErr) { await supabase.storage.from(BUCKETS.pdfs).remove([docPath]); throw new Error(insErr.message); }
+        const { error: rpcErr } = await supabase.rpc("enqueue_document_pipeline", {
+          p_document_id: documentId, p_passes: [...PIPELINE_PASSES], p_batch_size: pipelineBatchSize(),
+        });
+        if (rpcErr) throw new Error(rpcErr.message);
+      }
+      const path = `${buildingId}/source-${crypto.randomUUID()}.pdf`;
+      const { error: upErr2 } = await supabase.storage.from(BUCKETS.exports).upload(path, pdfFile, { contentType: "application/pdf" });
+      if (upErr2) throw new Error(upErr2.message);
+      const { error: reqErr } = await supabase.from("pdf_link_requests").insert({
+        building_id: buildingId, source_path: path, min_page: 1,
+        rows: { eye_text: eyeText.trim() || null, file_name: pdfFile.name, wait_document_id: documentId, rows: [] },
+      });
+      if (reqErr) throw new Error(reqErr.message);
+      setMessage("L'appli lit votre PDF (quelques minutes, gardez l'appli ouverte), puis pose les liens toute seule. Suivi ci-dessous.");
+      setPdfFile(null);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      await load();
+    }
+  }
 
   async function requestPdfLinks() {
     if (!pdfFile) return;
@@ -293,19 +335,16 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
             <input className="input" value={eyeText} onChange={(e) => setEyeText(e.target.value)} />
           </label>
         </div>
-        {linkReady === "empty" && (
-          <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
-            Ce bâtiment n&apos;a encore aucun matériau : l&apos;appli ne sait pas où sont les bulletins. Importez d&apos;abord votre PDF final
-            dans l&apos;onglet « Documents &amp; traitements », attendez la fin de la lecture, puis revenez ici déposer ce même PDF.
+        {linkReady !== "ok" && (
+          <p className="rounded-md bg-sky-50 p-2 text-sm text-sky-800">
+            Rien n&apos;est encore lu dans ce bâtiment : l&apos;appli va d&apos;abord lire votre PDF (quelques minutes, gardez l&apos;appli ouverte),
+            puis poser les liens toute seule. Les matériaux lus apparaîtront aussi dans le bâtiment.
           </p>
         )}
-        {linkReady === "no_bulletin" && (
-          <p className="rounded-md bg-amber-50 p-2 text-sm text-amber-800">
-            Aucun matériau n&apos;est relié à un bulletin d&apos;analyse pour l&apos;instant (lecture en cours, ou rapport sans bulletins) :
-            les liens ne peuvent pas être posés. Attendez la fin de la lecture du rapport, puis relancez.
-          </p>
-        )}
-        <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly || linkReady !== "ok"} onClick={() => void requestPdfLinks()}>Générer le PDF avec liens</button>
+        <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly}
+          onClick={() => void (linkReady === "ok" ? requestPdfLinks() : readThenLink())}>
+          {linkReady === "ok" ? "Générer le PDF avec liens" : "Lire ce PDF puis poser les liens"}
+        </button>
         {linkRequests.length > 0 && (
           <table className="table-base">
             <thead><tr><th>Demande</th><th>État</th><th>Résultat</th><th></th></tr></thead>
@@ -313,7 +352,7 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
               {linkRequests.map((r) => (
                 <tr key={r.id}>
                   <td className="text-xs">{formatDateTime(r.created_at)} · bulletins après la p. {r.min_page}</td>
-                  <td className="text-xs">{LINK_STATUS[r.status] ?? r.status}{r.last_error ? ` — ${r.last_error.replace(/^\w+Error: /, "")}` : ""}</td>
+                  <td className="text-xs">{r.status === "pending" && (r.rows as { wait_document_id?: string } | null)?.wait_document_id ? "Lecture du PDF en cours…" : LINK_STATUS[r.status] ?? r.status}{r.last_error ? ` — ${r.last_error.replace(/^\w+Error: /, "")}` : ""}</td>
                   <td className="text-xs">
                     {r.result ? `${r.result.linked ?? 0} lien(s)` : "—"}
                     {r.result?.unlinked && r.result.unlinked.length > 0 && (

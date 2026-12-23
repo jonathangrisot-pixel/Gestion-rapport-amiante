@@ -341,6 +341,41 @@ def add_links(pdf_bytes_path: str, rows: list[dict[str, Any]], min_page: int, ey
     return data, {"linked": linked, "unlinked": unlinked}
 
 
+def rows_from_document(db: Database, document_id: str) -> list[dict[str, Any]]:
+    """Lignes à relier d'après le rapport lu par l'appli (même contenu que la page Export envoie)."""
+    try:
+        document = db.get_document(document_id)
+    except LookupError:
+        raise RuntimeError("Le PDF lu pour les liens a été supprimé : déposez-le à nouveau.") from None
+    if document.get("status") in ("error", "cancelled"):
+        raise RuntimeError("La lecture du PDF n'a pas abouti : regardez « Documents & traitements », puis relancez.")
+    mats = db.select("materials", "id, sample_ref, lab_ref, material, dossier_number, justification_ref, source_excerpt",
+                     document_id=document_id, is_active=True)
+
+    def zpso(m: dict[str, Any]) -> int | None:
+        found = re.search(r"ZPSO #(\d+)", m.get("source_excerpt") or "")
+        return int(found.group(1)) if found else None
+
+    mats.sort(key=lambda m: (zpso(m) is None, zpso(m) or 0, m.get("sample_ref") or ""))
+    rows = []
+    for i, m in enumerate(mats, start=1):
+        ref = m.get("justification_ref") or ""
+        page = re.match(r"Bulletin d'analyse p\.\s*(\d+)", ref)
+        unsure = bool(page) and "ou page suivante" in ref
+        rows.append({
+            "index": i,
+            "label": f"Ligne {i} — {(m.get('sample_ref') + ' — ') if m.get('sample_ref') else ''}{m.get('material') or ''}"[:160],
+            "anchor": m.get("sample_ref"),
+            "report_ref": m.get("dossier_number") or document.get("dossier_number"),
+            "analysis_ref": m.get("lab_ref") or m.get("sample_ref"),
+            "document_id": document_id,
+            "target_page": int(page.group(1)) if page and not unsure else None,
+            "target_note": f"page du bulletin incertaine (p. {page.group(1)} ou la suivante) : lien à poser à la main" if unsure else None,
+            "zpso": zpso(m),
+        })
+    return rows
+
+
 def process_link_request(db: Database, req: dict[str, Any]) -> None:
     import os
     import tempfile
@@ -357,6 +392,15 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
         if isinstance(rows, dict):
             eye_text = rows.get("eye_text")
             rows = rows.get("rows") or []
+        wait_doc = (req.get("rows") or {}).get("wait_document_id") if isinstance(req.get("rows"), dict) else None
+        if wait_doc and not rows:
+            rows = rows_from_document(db, wait_doc)  # PDF lu par l'appli juste avant : lignes construites ici
+        min_page = int(req.get("min_page") or 1)
+        if wait_doc:
+            # Même PDF que celui lu : dernière page avant les bulletins = premier bulletin trouvé - 1
+            firsts = [int(r["target_page"]) for r in rows if r.get("target_page")]
+            if firsts:
+                min_page = min(firsts) - 1
         docs = {r.get("document_id") for r in rows if r.get("document_id") and r.get("target_page")}
         if docs:
             source_pdf = {}
@@ -373,7 +417,7 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
             # Demande envoyée par une ancienne version de la page (onglet pas rechargé) : sans page de bulletin,
             # les liens seraient faux. On le dit plutôt que de produire un PDF à moitié lié.
             raise RuntimeError("Page de l'appli pas à jour : recharge-la (Ctrl+F5 ou Cmd+Maj+R) puis relance la demande.")
-        data, result = add_links(tmp, rows, int(req.get("min_page") or 1), eye_text, source_pdf)
+        data, result = add_links(tmp, rows, min_page, eye_text, source_pdf)
     finally:
         os.remove(tmp)
 
