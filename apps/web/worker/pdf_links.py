@@ -396,8 +396,9 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
         if wait_doc and not rows:
             rows = rows_from_document(db, wait_doc)  # PDF lu par l'appli juste avant : lignes construites ici
         min_page = int(req.get("min_page") or 1)
-        if wait_doc:
+        if wait_doc and min_page <= 1:
             # Même PDF que celui lu : dernière page avant les bulletins = premier bulletin trouvé - 1
+            # (une valeur saisie à la main est gardée)
             firsts = [int(r["target_page"]) for r in rows if r.get("target_page")]
             if firsts:
                 min_page = min(firsts) - 1
@@ -418,6 +419,7 @@ def process_link_request(db: Database, req: dict[str, Any]) -> None:
             # les liens seraient faux. On le dit plutôt que de produire un PDF à moitié lié.
             raise RuntimeError("Page de l'appli pas à jour : recharge-la (Ctrl+F5 ou Cmd+Maj+R) puis relance la demande.")
         data, result = add_links(tmp, rows, min_page, eye_text, source_pdf)
+        result["min_page_used"] = min_page
     finally:
         os.remove(tmp)
 

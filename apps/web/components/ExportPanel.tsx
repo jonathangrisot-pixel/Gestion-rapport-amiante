@@ -196,7 +196,8 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
       const { error: upErr2 } = await supabase.storage.from(BUCKETS.exports).upload(path, pdfFile, { contentType: "application/pdf" });
       if (upErr2) throw new Error(upErr2.message);
       const { error: reqErr } = await supabase.from("pdf_link_requests").insert({
-        building_id: buildingId, source_path: path, min_page: 1,
+        // Valeur saisie à la main respectée ; sinon (1) l'appli la calcule après la lecture
+        building_id: buildingId, source_path: path, min_page: minPage ?? 1,
         rows: { eye_text: eyeText.trim() || null, file_name: pdfFile.name, wait_document_id: documentId, rows: [] },
       });
       if (reqErr) throw new Error(reqErr.message);
@@ -351,7 +352,10 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
             <tbody>
               {linkRequests.map((r) => (
                 <tr key={r.id}>
-                  <td className="text-xs">{formatDateTime(r.created_at)} · bulletins après la p. {r.min_page}</td>
+                  <td className="text-xs">{formatDateTime(r.created_at)} · {r.result && typeof (r.result as { min_page_used?: number }).min_page_used === "number"
+                    ? `bulletins après la p. ${(r.result as { min_page_used: number }).min_page_used}`
+                    : r.min_page <= 1 && (r.rows as { wait_document_id?: string } | null)?.wait_document_id
+                      ? "page des bulletins calculée par l'appli" : `bulletins après la p. ${r.min_page}`}</td>
                   <td className="text-xs">{r.status === "pending" && (r.rows as { wait_document_id?: string } | null)?.wait_document_id ? "Lecture du PDF en cours…" : LINK_STATUS[r.status] ?? r.status}{r.last_error ? ` — ${r.last_error.replace(/^\w+Error: /, "")}` : ""}</td>
                   <td className="text-xs">
                     {r.result ? `${r.result.linked ?? 0} lien(s)` : "—"}
