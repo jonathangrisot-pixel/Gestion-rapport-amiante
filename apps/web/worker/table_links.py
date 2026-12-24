@@ -15,7 +15,7 @@ from typing import Any
 import pymupdf
 
 TOK = re.compile(r"(?<![A-Z0-9])([A-Z]{1,2})[\s-]?([0-9O]{1,4})(?![0-9A-Z])")
-LAB = re.compile(r"(?i)(?:chantillon[\s-]*(?:[cd][a-zé]{1,4}n?t)|r[ée]f[ée]rence\s+client|r[ée]f\.?\s*client)\s*[:;,.]?[\s.…_-]*([A-Za-z0-9|]{1,8})")
+LAB = re.compile(r"(?i)(?:chantillon[\s-]*(?:[cd][a-zé]{1,4}n?t)|r[ée]f[ée]rence\s+client|r[ée]f\.?\s*client)\s*[:;,.]?[\s.…_-]*(?:\d{5,}\s*/\s*)?([A-Za-z0-9|]{1,8})")
 # Confusions courantes de l'OCR dans un n° (le S peut être un 5 ou un 8 : on ne le lit pas)
 FIX = str.maketrans({"O": "0", "D": "0", "Q": "0", "B": "8", "I": "1", "L": "1", "|": "1", "Z": "2", "G": "6", "T": "7"})
 OWN_REF = re.compile(r"R[ée]f\.?\s*:\s*([A-Z]{2,4}-[A-Z0-9]+-\d{4}-\d{3})")
@@ -97,6 +97,10 @@ def report_key(rep: str) -> str:
         found = re.search(pattern, rep)
         if found:
             return found.group(0)
+    runs = re.findall(r"\d[\d ]{4,}\d", re.sub(r"/.*", "", rep))
+    if runs:
+        # « CDAM 0710-A n°14300361 » : le n° du rapport est la plus longue suite de chiffres
+        return max((r.replace(" ", "") for r in runs), key=len)
     digits = re.sub(r"[^\d]", "", re.sub(r"/.*", "", rep))
     return digits or rep.strip()
 
@@ -119,7 +123,10 @@ def _alnum(t: str) -> str:
 
 def _tokens(t: str) -> set[str]:
     out = set()
-    for a, b in TOK.findall(t.upper()):
+    # « Bi » / « Bl » lus pour « B1 » : comptés aussi, pour ne pas croire un n° présent sur une seule page
+    up = t.upper()
+    up = up + "\n" + re.sub(r"(?<![A-Z0-9])([A-Z])[IL](?![A-Z0-9])", r"\g<1>1", up)
+    for a, b in TOK.findall(up):
         try:
             out.add(a + str(int(b.replace("O", "0"))))
         except ValueError:
@@ -136,7 +143,7 @@ def _lab_ids(t: str) -> set[str]:
         body = u[1:].translate(FIX)
         if not body.isdigit():
             continue
-        head = "P" if u[0] in "PFE" else u[0]
+        head = "P" if u[0] == "P" or (u[0] in "FE" and len(body) >= 3) else u[0]
         if head.isalpha():
             out.add(head + str(int(body)))
     return out
@@ -197,6 +204,28 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
         heads.append(head)
     if not sections:
         return {}
+    if len(sections) == 1:
+        # Pas d'intercalaires (Word) : un nouveau rapport commence là où son n° apparaît
+        keys = {_alnum(report_key(r.get("rep") or "")) for r in rows if (r.get("rep") or "").strip()}
+        keys = {k for k in keys if len(k) >= 6}
+        has = {p: {k for k in keys if k in _alnum(text(p))} for p in sections[0]}
+        cut = []
+        prev: set[str] = set()
+        for p in sections[0]:
+            if has[p] - prev and len(has[p]) == 1:
+                cut.append(p)
+            prev = has[p] or prev
+        if cut:
+            pages = sections[0]
+            sections, heads, cur = [], [], []
+            for p in pages:
+                if p in cut and cur:
+                    sections.append(cur)
+                    heads.append("")
+                    cur = []
+                cur.append(p)
+            sections.append(cur)
+            heads.append("")
     sec_text = [_norm(heads[i] + " " + " ".join(text(p) for p in s)) for i, s in enumerate(sections)]
     sec_alnum = [_alnum(t) for t in sec_text]
 
@@ -254,6 +283,12 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
         wanted = {it["s"] for it in its if it["s"]}
         return {p for p in pages if any(len(wanted & _tokens(line)) >= 3 for line in text(p).split("\n"))}
 
+    def keyed(cand: list[int], k: str) -> list[int]:
+        """Plusieurs pages possibles : on garde celles qui citent le n° du rapport, s'il n'en reste qu'une."""
+        kk = _alnum(k)
+        with_key = [p for p in cand if kk and kk in _alnum(text(p))]
+        return with_key if len(with_key) == 1 else cand
+
     def pages_of(k: str) -> list[int]:
         return [p for i in assign.get(k, []) for p in sections[i]]
 
@@ -264,6 +299,8 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
             if it["i"] in res or not it["s"]:
                 continue
             cand = [p for p in pages if it["s"] in lab_ids[p]]
+            if len(cand) > 1:
+                cand = keyed(cand, k)
             if len(cand) == 1:
                 res[it["i"]] = (cand[0], "référence client du bulletin")
     # 2) n° de prélèvement trouvé sur une seule page du rapport
@@ -278,6 +315,8 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
             cand = [p for p in pages if it["s"] in tokens[p]]
             if len(cand) > 1:
                 cand = [p for p in cand if p not in rc] or cand
+            if len(cand) > 1:
+                cand = keyed(cand, k)
             if len(cand) == 1:
                 res[it["i"]] = (cand[0], "n° de prélèvement")
     # 3) n° collé à la référence du dossier (« 10-001 », « _002 ») ; bulletins au nom de ce dossier compris
