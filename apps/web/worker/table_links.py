@@ -205,7 +205,10 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
         rep = (r.get("rep") or "").strip()
         key = report_key(rep) if rep else own_ref
         s = sample_key(r.get("smp") if rep else r.get("own"))
-        items.append({"i": i, "key": key, "s": s})
+        word = re.findall(r"[A-Za-z]{4,}", rep)
+        n_only = re.fullmatch(r"0*(\d{1,3})", (r.get("smp") or "").strip()) if rep else None
+        items.append({"i": i, "key": key, "s": s, "word": word[-1].upper() if word else None,
+                      "n": int(n_only.group(1)) if n_only else None})
     groups: dict[str, list[dict[str, Any]]] = collections.OrderedDict()
     for it in items:
         groups.setdefault(it["key"], []).append(it)
@@ -293,12 +296,26 @@ def resolve(native: dict[int, str], ocr: dict[int, str], rows: list[dict[str, An
             if not m:
                 continue
             # fin du n° de dossier + n° du prélèvement : « …2610-0 09-001 », « 093509_001 »
-            pat = re.compile(r"(?:%s)\s?[-_]\s?%03d(?![0-9])" % ("|".join(sorted(tails)), int(m.group(1))))
+            # (l'OCR coupe parfois « …011- » / « 048 » sur deux lignes de la même case)
+            tail = "|".join(sorted(tails))
+            nnn = "%03d" % int(m.group(1))
+            pat = re.compile(r"(?:%s)\s?[-_]\s?%s(?![0-9])|(?:%s)\s?-(?:(?![0-9]{2})[^\n]){0,60}\n\s*%s(?![0-9])" % (tail, nnn, tail, nnn))
             cand = [p for p in pages if pat.search(text(p).upper().replace("O", "0"))]
             if len(cand) > 1:
                 cand = [p for p in cand if re.search(r"AMIANTE|CHRYSOTILE", text(p).upper())]
             if len(cand) == 1:
                 res[it["i"]] = (cand[0], "n° du prélèvement dans la référence")
+
+    # 3 bis) n° seul (« 19 ») : « GS CHAMBORD_19 » sur le bulletin (dernier mot du n° de rapport + n°)
+    for k, its in groups.items():
+        pages = pages_of(k)
+        for it in its:
+            if it["i"] in res or it["n"] is None or not it["word"]:
+                continue
+            pat = re.compile(r"%s[\s._-]{1,3}0*%d(?![0-9])" % (re.escape(it["word"]), it["n"]))
+            cand = [p for p in pages if pat.search(text(p).upper())]
+            if len(cand) == 1:
+                res[it["i"]] = (cand[0], "n° du prélèvement après le nom du site")
 
     # Garde-fou : un lien qui casse seul l'ordre des prélèvements est retiré
     def num(it: dict[str, Any]) -> tuple[str, int] | None:

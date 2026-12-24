@@ -417,10 +417,54 @@ def rows_from_document(db: Database, document_id: str) -> list[dict[str, Any]]:
     return rows
 
 
+def process_docx_request(db: Database, req: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Word déposé → même Word, avec un lien sur chaque œil vers l'image du bulletin."""
+    from . import docx_links, table_links
+
+    data = db.download("exports", req["source_path"])
+    parsed = docx_links.parse(data)
+    rows, units = parsed["rows"], parsed["units"]
+    if not rows:
+        raise RuntimeError("Aucun œil trouvé dans les tableaux de ce Word (colonnes « N° de rapport antérieur » "
+                           "et « N° prélèvement antérieur » attendues).")
+    if not units:
+        raise RuntimeError("Aucun bulletin (grande image) trouvé après les tableaux de ce Word.")
+    ocr_by_media: dict[str, str] = meta.get("ocr") or {}
+    native = {k + 1: u["text"] for k, u in enumerate(units)}
+    ocr = {k + 1: ocr_by_media.get(u["media"].split("/")[-1], "") for k, u in enumerate(units)}
+    found = table_links.resolve(native, ocr, rows, parsed.get("own_ref") or "", 1)
+    out = docx_links.write_links(data, parsed, {i: page - 1 for i, (page, _how) in found.items()})
+    unlinked = []
+    for i, row in enumerate(rows):
+        if i in found:
+            continue
+        sample = row["smp"] if row["rep"] else row["own"]
+        label = (f"Ligne {i + 1}" + (f" — ZPSO {row['zpso']}" if row.get("zpso") else "") + f" — {row['own'] or '?'}"
+                 + (f" (rapport {row['rep']}, {row['smp']})" if row["rep"] else ""))
+        unlinked.append({"index": i + 1, "label": label[:160],
+                         "reason": f"Bulletin de « {sample or '?'} » non retrouvé avec certitude : lien à poser à la main"})
+    result = {"linked": len(found), "unlinked": unlinked, "format": "word", "bulletins": len(units)}
+    export_id = str(uuid.uuid4())
+    path = f"{req['building_id']}/{export_id}.docx"
+    db.upload("exports", path, out, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+    try:
+        db.table("exports").insert({
+            "id": export_id, "building_id": req["building_id"], "format": "docx", "storage_path": path,
+            "options": {"type": "liens_petit_oeil", "request_id": req["id"]}, "unlinked_rows": unlinked,
+        }).execute()
+    except Exception:
+        db.remove("exports", [path])
+        raise
+    db.finish_link_request(req["id"], True, result, path, None)
+
+
 def process_link_request(db: Database, req: dict[str, Any]) -> None:
     import os
     import tempfile
 
+    if isinstance(req.get("rows"), dict) and req["rows"].get("kind") == "docx":
+        process_docx_request(db, req, req["rows"])
+        return
     building_id = req["building_id"]
     source = db.download("exports", req["source_path"])
     with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as fh:

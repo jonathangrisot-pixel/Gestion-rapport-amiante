@@ -8,7 +8,7 @@ import { BUCKETS, PIPELINE_PASSES, pipelineBatchSize } from "@/lib/pipeline";
 /** En dessous de cette confiance OCR, on essaie la page tournée d'un quart de tour. */
 const ROTATION_RETRY_BELOW = 60;
 
-function rotateCanvas(source: HTMLCanvasElement, angle: 90 | 270): HTMLCanvasElement {
+export function rotateCanvas(source: HTMLCanvasElement, angle: 90 | 270): HTMLCanvasElement {
   const out = document.createElement("canvas");
   out.width = source.height;
   out.height = source.width;
@@ -50,7 +50,7 @@ type TesseractWorker = Awaited<ReturnType<typeof import("tesseract.js")["createW
 
 let ocrWorker: Promise<TesseractWorker> | null = null;
 
-function getOcrWorker(): Promise<TesseractWorker> {
+export function getOcrWorker(): Promise<TesseractWorker> {
   if (!ocrWorker) {
     ocrWorker = import("tesseract.js").then(({ createWorker }) => createWorker("fra"));
     ocrWorker.catch(() => {

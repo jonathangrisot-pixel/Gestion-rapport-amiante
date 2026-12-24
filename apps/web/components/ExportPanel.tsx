@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { collectLinks, type UnlinkedRow } from "@/lib/export/anchors";
 import { DEFAULT_COLUMNS, FIELD_MAP, buildItems, type ExportItem } from "@/lib/export/fields";
 import { buildWordHtml } from "@/lib/export/html";
+import { readDocxImages } from "@/lib/docxImageOcr";
 import { STATUS_LABELS, formatDateTime } from "@/lib/labels";
 import { BUCKETS, PIPELINE_PASSES, pdfPath, pipelineBatchSize } from "@/lib/pipeline";
 import { getBrowserSupabase } from "@/lib/supabase/client";
@@ -56,6 +57,7 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
   const [minPage, setMinPage] = useState<number | null>(null);
   const [anchorField, setAnchorField] = useState("sample_ref");
   const [eyeText, setEyeText] = useState("");
+  const isWord = !!pdfFile && /\.docx$/i.test(pdfFile.name);
 
   const load = useCallback(async () => {
     const all: Material[] = [];
@@ -246,9 +248,40 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
     await load();
   }
 
+  /** Word déposé : l'appli lit les bulletins (images) ici, puis rend le même Word avec les liens. */
+  async function requestWordLinks() {
+    if (!pdfFile) return;
+    const file = pdfFile;
+    setBusy(true); setError(null);
+    try {
+      setMessage("Lecture des bulletins du Word… gardez cette page ouverte.");
+      const ocr = await readDocxImages(file, (done, total) =>
+        setMessage(`Lecture des bulletins du Word : image ${done} sur ${total}… gardez cette page ouverte.`));
+      const path = `${buildingId}/source-${crypto.randomUUID()}.docx`;
+      const { error: upErr } = await supabase.storage.from(BUCKETS.exports).upload(path, file, {
+        contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      });
+      if (upErr) throw new Error(upErr.message);
+      const { error: insErr } = await supabase.from("pdf_link_requests").insert({
+        building_id: buildingId, source_path: path, min_page: 1,
+        rows: { kind: "docx", file_name: file.name, ocr, rows: [] },
+      });
+      if (insErr) { await supabase.storage.from(BUCKETS.exports).remove([path]); throw new Error(insErr.message); }
+      setMessage("Bulletins lus. L'appli pose les liens dans votre Word (environ une minute), suivi ci-dessous.");
+      setPdfFile(null);
+    } catch (e) {
+      setMessage(null);
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+      await load();
+    }
+  }
+
   async function download(path: string, sourceName?: string | null) {
-    // Même nom que le PDF déposé, avec « _liensanalyse » ajouté
-    const name = sourceName ? `${sourceName.replace(/\.pdf$/i, "")}_liensanalyse.pdf` : true;
+    // Même nom que le fichier déposé (PDF ou Word), avec « _liensanalyse » ajouté
+    const ext = /\.docx$/i.test(path) ? "docx" : "pdf";
+    const name = sourceName ? `${sourceName.replace(/\.(pdf|docx)$/i, "")}_liensanalyse.${ext}` : true;
     const { data, error: err } = await supabase.storage.from(BUCKETS.exports).createSignedUrl(path, 600, { download: name });
     if (err || !data) { setError(err?.message ?? "Lien indisponible"); return; }
     window.location.href = data.signedUrl;
@@ -316,13 +349,13 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
       </section>
 
       <section className="card space-y-3">
-        <h2 className="font-semibold">Liens « œil » vers les analyses dans le PDF final</h2>
+        <h2 className="font-semibold">Liens « œil » vers les analyses dans le dossier final (PDF ou Word)</h2>
         <p className="text-xs text-slate-500">
-          Déposez votre PDF final complet (tableaux et bulletins). Pour chaque ligne du tableau, l&apos;appli pose le lien sur l&apos;œil et le fait pointer
-          vers la page du bulletin d&apos;analyse. Les lignes qu&apos;elle ne peut pas relier sans doute sont listées, pour les faire à la main.
+          Déposez votre dossier final complet (tableaux et bulletins), en PDF ou en Word. Pour chaque ligne du tableau, l&apos;appli pose le lien sur l&apos;œil et le fait pointer
+          vers le bulletin d&apos;analyse. Vous récupérez le même format : un PDF pour un PDF, un Word pour un Word. Les lignes qu&apos;elle ne peut pas relier sans doute sont listées, pour les faire à la main.
         </p>
         <div className="grid gap-3 md:grid-cols-4">
-          <input type="file" accept="application/pdf" className="input md:col-span-2" onChange={(e) => setPdfFile(e.target.files?.[0] ?? null)} />
+          <input type="file" accept="application/pdf,.docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" className="input md:col-span-2" onChange={(e) => setPdfFile(e.target.files?.[0] ?? null)} />
           <label className="block text-sm"><span className="text-xs text-slate-500">Dernière page avant les bulletins du labo</span>
             <input type="number" min={1} className="input" value={lastTablePage} onChange={(e) => setMinPage(Math.max(1, Number(e.target.value) || 1))} />
             <span className="text-xs text-slate-400">{minPage === null ? "Remplie par l'appli : corrigez-la si besoin." : "Valeur saisie à la main."}</span>
@@ -336,15 +369,21 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
             <input className="input" value={eyeText} onChange={(e) => setEyeText(e.target.value)} />
           </label>
         </div>
-        {linkReady !== "ok" && (
+        {isWord && (
+          <p className="rounded-md bg-sky-50 p-2 text-sm text-sky-800">
+            Word : l&apos;appli lit d&apos;abord les bulletins (images) sur votre ordinateur, quelques minutes, gardez la page ouverte.
+            Les cases ci-dessus ne servent pas pour un Word.
+          </p>
+        )}
+        {!isWord && linkReady !== "ok" && (
           <p className="rounded-md bg-sky-50 p-2 text-sm text-sky-800">
             Rien n&apos;est encore lu dans ce bâtiment : l&apos;appli va d&apos;abord lire votre PDF (quelques minutes, gardez l&apos;appli ouverte),
             puis poser les liens toute seule. Les matériaux lus apparaîtront aussi dans le bâtiment.
           </p>
         )}
         <button className="btn-primary" type="button" disabled={!pdfFile || busy || readOnly}
-          onClick={() => void (linkReady === "ok" ? requestPdfLinks() : readThenLink())}>
-          {linkReady === "ok" ? "Générer le PDF avec liens" : "Lire ce PDF puis poser les liens"}
+          onClick={() => void (isWord ? requestWordLinks() : linkReady === "ok" ? requestPdfLinks() : readThenLink())}>
+          {isWord ? "Poser les liens dans ce Word" : linkReady === "ok" ? "Générer le PDF avec liens" : "Lire ce PDF puis poser les liens"}
         </button>
         {linkRequests.length > 0 && (
           <table className="table-base">
@@ -352,7 +391,7 @@ export function ExportPanel({ buildingId, buildingName, readOnly }: { buildingId
             <tbody>
               {linkRequests.map((r) => (
                 <tr key={r.id}>
-                  <td className="text-xs">{formatDateTime(r.created_at)} · {r.result && typeof (r.result as { min_page_used?: number }).min_page_used === "number"
+                  <td className="text-xs">{formatDateTime(r.created_at)} · {(r.rows as { kind?: string } | null)?.kind === "docx" ? "Word" : r.result && typeof (r.result as { min_page_used?: number }).min_page_used === "number"
                     ? `bulletins après la p. ${(r.result as { min_page_used: number }).min_page_used}`
                     : r.min_page <= 1 && (r.rows as { wait_document_id?: string } | null)?.wait_document_id
                       ? "page des bulletins calculée par l'appli" : `bulletins après la p. ${r.min_page}`}</td>
